@@ -1,0 +1,23 @@
+<Project>
+  <!-- Gemeinsame Einstellungen aller Projekte. Version und Build-Nummer kommen aus VERSION und BUILD_NUMBER,
+       damit Builds aus build.ps1, Visual Studio und dotnet build dieselbe Nummer tragen. -->
+  <PropertyGroup>
+    <TbbVersion>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)VERSION').Trim())</TbbVersion>
+    <TbbBuild>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)BUILD_NUMBER').Trim())</TbbBuild>
+    <Version>$(TbbVersion).$(TbbBuild)</Version>
+    <FileVersion>$(Version)</FileVersion>
+    <InformationalVersion>$(TbbVersion) (Build $(TbbBuild))</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>TimeBackupBox</Product>
+    <Company>justbox</Company>
+
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>de;en</SatelliteResourceLanguages>
+    <Deterministic>true</Deterministic>
+    <!-- Keine NuGet-Pakete im Projekt; die Sicherheitsprüfung bräuchte nur unnötig Netz (und scheitert an der Firewall). -->
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>

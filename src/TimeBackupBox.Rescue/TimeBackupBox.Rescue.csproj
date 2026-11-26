@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Rettungsprogramm: läuft im Rettungssystem (WinRE) vom Stick und stellt eine Systemsicherung wieder her; erstellt
+       auf dem laufenden Windows auch den Stick selbst. Konsole statt WPF, weil WinRE keine WPF-Oberfläche kann.
+       Eigenständig veröffentlicht (WinRE hat kein .NET); ohne ICU (fehlt in WinRE), darum InvariantGlobalization –
+       die Texte kommen ohnehin aus Loc. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>TimeBackupBox-Rescue</AssemblyName>
+    <RootNamespace>TimeBackupBox.Rescue</RootNamespace>
+    <ApplicationIcon>..\TimeBackupBox\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PredefinedCulturesOnly>false</PredefinedCulturesOnly>
+    <UseSystemResourceKeys>false</UseSystemResourceKeys>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TimeBackupBox.Core\TimeBackupBox.Core.csproj" />
+  </ItemGroup>
+</Project>

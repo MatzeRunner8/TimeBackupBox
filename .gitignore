@@ -1,0 +1,12 @@
+# Build und Pakete
+build/
+dist/
+bin/
+obj/
+# Entwickler-Instanz (run.cmd)
+.dev/
+# IDE
+.vs/
+*.user
+# Eigene Analyse-Notizen, bleiben lokal
+docs/RE-NOTES.md

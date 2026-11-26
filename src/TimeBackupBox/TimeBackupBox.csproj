@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>TimeBackupBox</AssemblyName>
+    <RootNamespace>TimeBackupBox</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <StartupObject>TimeBackupBox.Program</StartupObject>
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TimeBackupBox.Core\TimeBackupBox.Core.csproj" />
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
+    <!-- Offizieller Ko-fi-Knopf (storage.ko-fi.com/cdn/kofi6.png, 580×146), eingebettet: das Fenster lädt nichts aus dem Netz. -->
+    <Resource Include="kofi.png" />
+  </ItemGroup>
+</Project>

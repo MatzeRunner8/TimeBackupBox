@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TimeBackupBox.Core/TimeBackupBox.Core.csproj" />
+    <Project Path="src/TimeBackupBox/TimeBackupBox.csproj" />
+    <Project Path="src/TimeBackupBox.Rescue/TimeBackupBox.Rescue.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TimeBackupBox.Tests/TimeBackupBox.Tests.csproj" />
+  </Folder>
+</Solution>
