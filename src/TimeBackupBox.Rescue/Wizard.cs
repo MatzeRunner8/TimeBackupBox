@@ -219,7 +219,7 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
                                                           "The disks have changed (plugged in or removed?). For safety nothing was erased – please start again."));
             var uefi = Disks.IsUefi();
             Ui.Step(Loc.T($"Datenträger wird eingerichtet ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …", $"Setting up the disk ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …"));
-            var (win, system) = Partition(target.Number, uefi);
+            var (win, system, cloned) = Partition(target.Number, uefi, SystemRunner.VolumeIdIn(backup.Snapshot, root));
             windows = win;
             // Kurze 8.3-Namen: beim Anlegen aus (NTFS soll keine erfinden), zum Setzen der gesicherten an, danach wie im Original.
             SetShortNameCreation(windows, enabled: false);
@@ -237,7 +237,7 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             _warnings += report.ProblemCount;
 
             Ui.Step(Loc.T("Windows wird startfähig gemacht …", "Making Windows bootable …"));
-            FixRegistry(windows, root);
+            FixRegistry(windows, root, letterDone: cloned);
             RestoreWinRe(windows);
             MakeBootable(windows, system, uefi, backup.Snapshot);
 
@@ -305,19 +305,64 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
 
     /// <summary>Löscht den Datenträger und legt die Partitionen an, wie Windows Setup es tut: UEFI mit EFI-Systempartition,
     /// MSR und Windows; BIOS mit einer aktiven Windows-Partition. Gibt die Wurzeln von Windows und EFI zurück.</summary>
-    private static (string Windows, string? System) Partition(int disk, bool uefi)
+    private (string Windows, string? System, bool Cloned) Partition(int disk, bool uefi, byte[]? originalId)
     {
         var letters = Disks.FreeLetters();
         if (letters.Count < 2) throw new IOException(Loc.T("Keine freien Laufwerksbuchstaben.", "No free drive letters."));
         char w = letters[0], s = letters[1];
-        var script = uefi
-            ? $"select disk {disk}\nclean\nconvert gpt\ncreate partition efi size=300\nformat quick fs=fat32 label=\"System\"\nassign letter={s}\n" +
-              $"create partition msr size=16\ncreate partition primary\nformat quick fs=ntfs label=\"Windows\"\nassign letter={w}\nexit\n"
-            : $"select disk {disk}\nclean\nconvert mbr\ncreate partition primary\nformat quick fs=ntfs label=\"Windows\"\nactive\nassign letter={w}\nexit\n";
-        var (code, output) = Shell.Diskpart(script);
         var windows = $"{w}:\\";
-        if (code != 0 || !Directory.Exists(windows)) throw new IOException(Loc.T("Einrichten des Datenträgers fehlgeschlagen (diskpart): ", "Setting up the disk failed (diskpart): ") + Shell.Tail(output));
-        return (windows, uefi ? $"{s}:\\" : null);
+        void Run(string script)
+        {
+            var (code, output) = Shell.Diskpart(script);
+            if (code != 0) throw new IOException(Loc.T("Einrichten des Datenträgers fehlgeschlagen (diskpart): ", "Setting up the disk failed (diskpart): ") + Shell.Tail(output));
+        }
+
+        // Die neue Windows-Partition bekommt die Kennung der alten: dann erkennt Windows sie über seine Registry
+        // (MountedDevices) als sein C: wieder, samt Volume-Kennung – ohne dass die Registry angefasst werden muss.
+        // Nur, wenn kein anderer Datenträger dieselbe Kennung trägt (etwa die alte Platte, noch angeschlossen).
+        if (uefi)
+        {
+            Guid? clone = null;
+            if (originalId is { Length: 24 } && originalId.AsSpan(0, 8).SequenceEqual("DMIO:ID:"u8))
+            {
+                var guid = new Guid(originalId.AsSpan(8, 16));
+                if (!Disks.GptPartitionIds().Any(p => p.Id == guid)) clone = guid;
+                else if (test) { clone = Guid.NewGuid(); Ui.Log.Add($"Test: Kennung {guid} ist vergeben (laufendes Windows) – Ersatz {clone}"); }
+                else Ui.Log.Add($"Partitionskennung {guid} ist schon vergeben (alte Platte noch angeschlossen?) – Laufwerksbuchstabe über die Registry");
+            }
+            var head = $"select disk {disk}\nclean\nconvert gpt\ncreate partition efi size=300\nformat quick fs=fat32 label=\"System\"\nassign letter={s}\n" +
+                       "create partition msr size=16\ncreate partition primary\n";
+            var format = $"format quick fs=ntfs label=\"Windows\"\nassign letter={w}\nexit\n";
+            if (clone is { } id)
+            {
+                Run(head + "exit\n");
+                Disks.SetGptPartitionId(disk, id);
+                Ui.Log.Add($"Partitionskennung der Windows-Partition: {id}");
+                Run($"select disk {disk}\nselect partition 3\n" + format);
+            }
+            else Run(head + format);
+            if (!Directory.Exists(windows)) throw new IOException(Loc.T("Die neue Windows-Partition ist nicht erreichbar.", "The new Windows partition is not reachable."));
+            return (windows, $"{s}:\\", clone != null);
+        }
+
+        // BIOS/MBR: Kennung = Datenträgersignatur + Startversatz der Partition.
+        var mbr = "";
+        var cloned = false;
+        if (originalId is { Length: 12 })
+        {
+            var signature = BitConverter.ToUInt32(originalId, 0);
+            var offset = BitConverter.ToInt64(originalId, 4);
+            if (!Disks.MbrSignatures().Any(m => m.Signature == signature) && offset >= 1 << 20 && offset % 1024 == 0)
+            {
+                mbr = $"uniqueid disk id={signature:X8}\n";
+                cloned = true;
+                Ui.Log.Add($"Datenträgersignatur {signature:X8}, Windows-Partition bei {offset / 1024} KB");
+                Run($"select disk {disk}\nclean\nconvert mbr\n{mbr}create partition primary offset={offset / 1024}\nformat quick fs=ntfs label=\"Windows\"\nactive\nassign letter={w}\nexit\n");
+            }
+        }
+        if (!cloned) Run($"select disk {disk}\nclean\nconvert mbr\ncreate partition primary\nformat quick fs=ntfs label=\"Windows\"\nactive\nassign letter={w}\nexit\n");
+        if (!Directory.Exists(windows)) throw new IOException(Loc.T("Die neue Windows-Partition ist nicht erreichbar.", "The new Windows partition is not reachable."));
+        return (windows, null, cloned);
     }
 
     /// <summary>Anpassungen in der Registry des zurückgeschriebenen Windows:
@@ -327,18 +372,22 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
     ///   so sein Backup-Laufwerk wieder).
     /// – Die Windows-eigenen Treiber für AHCI und NVMe starten mit dem System, damit Windows auch von einer Platte an einem
     ///   anderen Controller-Typ als vorher startet.</summary>
-    private void FixRegistry(string windows, string root)
+    private void FixRegistry(string windows, string root, bool letterDone)
     {
         using var hive = OfflineHive.Open(Path.Combine(windows, @"Windows\System32\config\SYSTEM"));
         if (hive == null)
         {
-            Warn(Loc.T("Die Registry des wiederhergestellten Windows ließ sich nicht öffnen – Laufwerksbuchstabe und Treiber bleiben, wie sie waren.",
-                       "The restored Windows' registry could not be opened – drive letter and drivers stay as they were."));
+            // Aus einer Schattenkopie ist die Registry im Zustand „nach Stromausfall“: Windows bringt sie beim Start selbst in
+            // Ordnung, von außen lässt sie sich aber oft nicht öffnen. Mit übernommener Partitionskennung braucht es das nicht.
+            if (letterDone) Ui.Log.Add("Registry nicht bearbeitbar – nicht nötig, die Partitionskennung ist übernommen");
+            else Warn(Loc.T("Die Registry des wiederhergestellten Windows ließ sich nicht öffnen und die alte Partitionskennung nicht übernehmen – Windows startet womöglich mit einem anderen Laufwerksbuchstaben.",
+                            "The restored Windows' registry could not be opened and the old partition ID could not be taken over – Windows may start with a different drive letter."));
             return;
         }
         try
         {
-            var id = Disks.MountedDevicesId(windows);
+            var id = letterDone ? null : Disks.MountedDevicesId(windows);
+            if (!letterDone)
             using (var md = hive.Root.CreateSubKey("MountedDevices", writable: true))
             {
                 var name = $@"\DosDevices\{root.ToUpperInvariant()}:";
@@ -483,7 +532,8 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         var source = $"\"{windows}Windows\"";
         var target = uefi ? $"/s {system!.TrimEnd('\\')} /f UEFI" : $"/s {windows.TrimEnd('\\')} /f BIOS";
         // Im Test am laufenden PC die Firmware-Starteinträge nie anfassen; im Rettungssystem soll der neue Eintrag hinein.
-        var extra = test ? " /nofirmwaresync" : "";
+        // Im Test am laufenden PC: dessen Startkonfiguration ist geladen, daher /offline (sonst Namenskollision), und /nofirmwaresync.
+        var extra = test ? " /offline /nofirmwaresync" : "";
         // Startmanager derselben Generation wie der, mit dem der Stick gerade gestartet ist: Startete der PC mit dem
         // Startmanager der neuen Zertifikate (ab 2023), vertraut seine Firmware ihnen sicher; startete er mit dem von 2011,
         // vielleicht nicht – dann den bisherigen, den sie gerade akzeptiert hat.

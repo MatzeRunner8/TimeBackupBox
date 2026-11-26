@@ -69,6 +69,32 @@ public sealed class App : Application
         }
     }
 
+    /// <summary>Mausrad über einer Liste (Ordner, Ausschlüsse, Backups): Hat die Liste selbst nichts zu scrollen oder ist
+    /// sie am Anfang bzw. Ende angekommen, geht das Rad an das Fenster dahinter – sonst bliebe das Fenster stehen, sobald
+    /// der Mauszeiger über einer Liste ist.</summary>
+    private static void ForwardWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        if (e.Handled || sender is not ListBox list) return;
+        var inner = FindScrollViewer(list);
+        var canScroll = inner is { ScrollableHeight: > 0 }
+                        && (e.Delta > 0 ? inner.VerticalOffset > 0 : inner.VerticalOffset < inner.ScrollableHeight);
+        if (canScroll) return;
+        e.Handled = true;
+        if (System.Windows.Media.VisualTreeHelper.GetParent(list) is UIElement parent)
+            parent.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta) { RoutedEvent = UIElement.MouseWheelEvent, Source = list });
+    }
+
+    private static ScrollViewer? FindScrollViewer(DependencyObject element)
+    {
+        for (var i = 0; i < System.Windows.Media.VisualTreeHelper.GetChildrenCount(element); i++)
+        {
+            var child = System.Windows.Media.VisualTreeHelper.GetChild(element, i);
+            if (child is ScrollViewer viewer) return viewer;
+            if (FindScrollViewer(child) is { } found) return found;
+        }
+        return null;
+    }
+
     public static int Build => Assembly.GetExecutingAssembly().GetName().Version?.Revision ?? 0;
     public static string Title => $"TimeBackupBox {Version} (Build {Build})" + (Paths.IsDev ? " [Dev]" : "");
 
@@ -84,6 +110,7 @@ public sealed class App : Application
         // anderen, damit auch die ersten Protokollzeilen schon in der richtigen Sprache stehen.
         if (Arg("--lang") is { } lang) Loc.German = lang.StartsWith("de", StringComparison.OrdinalIgnoreCase);
         var migrated = Paths.MigrateLegacy(); // vor dem ersten Protokolleintrag, der den neuen Datenordner anlegt
+        EventManager.RegisterClassHandler(typeof(ListBox), UIElement.PreviewMouseWheelEvent, new System.Windows.Input.MouseWheelEventHandler(ForwardWheel));
         DispatcherUnhandledException += (_, a) =>
         {
             Log.Write(Loc.T("Absturz: ", "Crash: ") + a.Exception);

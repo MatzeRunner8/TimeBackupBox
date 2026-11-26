@@ -382,9 +382,16 @@ public static unsafe partial class FileOps
     /// eingeschaltete 8.3-Namen.</summary>
     public static void SetShortName(string path, string shortName)
     {
-        using var h = CreateFileW(Long(path), 0x10000000 /*GENERIC_ALL*/, ShareAll, IntPtr.Zero, OpenExisting, FlagBackupSemantics | FlagOpenReparsePoint, IntPtr.Zero);
-        if (h.IsInvalid || !SetFileShortNameW(h, shortName))
-            throw new IOException(Loc.T($"Kurzname {shortName} nicht gesetzt", $"Short name {shortName} not set"), new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+        // Erst mit dem knappsten Zugriff (umbenennen + Attribute): ohne Schreibzugriff prüft kein Virenscanner die Datei beim
+        // Schließen – bei Hunderttausenden Windows-Dateien ein großer Unterschied. Sonst wie dokumentiert mit GENERIC_ALL.
+        foreach (var access in new[] { Delete | 0x100u /*FILE_WRITE_ATTRIBUTES*/ | 0x00100000u /*SYNCHRONIZE*/, 0x10000000u /*GENERIC_ALL*/ })
+        {
+            using var h = CreateFileW(Long(path), access, ShareAll, IntPtr.Zero, OpenExisting, FlagBackupSemantics | FlagOpenReparsePoint, IntPtr.Zero);
+            if (!h.IsInvalid && SetFileShortNameW(h, shortName)) return;
+            var error = Marshal.GetLastPInvokeError();
+            if (error != 5 /*ERROR_ACCESS_DENIED*/ || access == 0x10000000u)
+                throw new IOException(Loc.T($"Kurzname {shortName} nicht gesetzt", $"Short name {shortName} not set"), new System.ComponentModel.Win32Exception(error));
+        }
     }
 
     /// <summary>Setzt die Berechtigungen (und auf Wunsch den Besitzer) genau dieses einen Ordners. Anders als

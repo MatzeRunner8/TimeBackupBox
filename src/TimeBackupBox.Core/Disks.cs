@@ -196,6 +196,71 @@ public static unsafe partial class Disks
         }
     }
 
+    private static readonly Guid GptBasicData = new("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7");
+
+    /// <summary>Partitions-GUIDs aller GPT-Partitionen aller Datenträger (um doppelte Kennungen zu vermeiden).</summary>
+    public static List<(int Disk, Guid Id)> GptPartitionIds()
+    {
+        var ids = new List<(int, Guid)>();
+        for (var n = 0; n < 64; n++)
+        {
+            using var h = Open($@"\\.\PhysicalDrive{n}");
+            if (h.IsInvalid) continue;
+            var layout = new byte[48 + 144 * 128];
+            fixed (byte* l = layout)
+            {
+                if (!DeviceIoControl(h, 0x00070050, null, 0, l, (uint)layout.Length, out _, IntPtr.Zero) || *(int*)l != 1) continue;
+                var count = Math.Min(*(int*)(l + 4), 128);
+                for (var i = 0; i < count; i++) ids.Add((n, new Guid(new ReadOnlySpan<byte>(l + 48 + 144 * i + 48, 16))));
+            }
+        }
+        return ids;
+    }
+
+    /// <summary>MBR-Datenträgersignaturen aller Datenträger.</summary>
+    public static List<(int Disk, uint Signature)> MbrSignatures()
+    {
+        var list = new List<(int, uint)>();
+        for (var n = 0; n < 64; n++)
+        {
+            using var h = Open($@"\\.\PhysicalDrive{n}");
+            if (h.IsInvalid) continue;
+            var big = new byte[48 + 144 * 128];
+            fixed (byte* l = big)
+                if (DeviceIoControl(h, 0x00070050, null, 0, l, (uint)big.Length, out _, IntPtr.Zero) && *(int*)l == 0) list.Add((n, *(uint*)(l + 8)));
+        }
+        return list;
+    }
+
+    /// <summary>Gibt der größten Daten-Partition eines GPT-Datenträgers die gewünschte Partitions-GUID (wie die alte
+    /// Windows-Partition): Windows erkennt sie dann über HKLM\SYSTEM\MountedDevices als sein bisheriges C: wieder, samt
+    /// Volume-Kennung – ganz ohne Eingriff in die Registry. Vor dem Formatieren aufrufen. Braucht Adminrechte.</summary>
+    public static void SetGptPartitionId(int disk, Guid id)
+    {
+        using var h = CreateFileW($@"\\.\PhysicalDrive{disk}", 0xC0000000 /*GENERIC_READ|WRITE*/, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h.IsInvalid) throw new IOException(Loc.T($"Datenträger {disk} nicht beschreibbar.", $"Disk {disk} not writable."), new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+        var layout = new byte[48 + 144 * 128];
+        fixed (byte* l = layout)
+        {
+            if (!DeviceIoControl(h, 0x00070050, null, 0, l, (uint)layout.Length, out _, IntPtr.Zero)) throw new IOException("IOCTL_DISK_GET_DRIVE_LAYOUT_EX", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+            if (*(int*)l != 1) throw new InvalidOperationException(Loc.T("Kein GPT-Datenträger.", "Not a GPT disk."));
+            var count = Math.Min(*(int*)(l + 4), 128);
+            int target = -1;
+            long largest = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var p = l + 48 + 144 * i;
+                if (new Guid(new ReadOnlySpan<byte>(p + 32, 16)) == GptBasicData && *(long*)(p + 16) > largest) { largest = *(long*)(p + 16); target = i; }
+            }
+            if (target < 0) throw new InvalidOperationException(Loc.T("Keine Daten-Partition gefunden.", "No data partition found."));
+            for (var i = 0; i < count; i++) l[48 + 144 * i + 28] = 1; // RewritePartition
+            id.TryWriteBytes(new Span<byte>(l + 48 + 144 * target + 48, 16));
+            if (!DeviceIoControl(h, 0x0007C054 /*IOCTL_DISK_SET_DRIVE_LAYOUT_EX*/, l, (uint)(48 + 144 * count), null, 0, out _, IntPtr.Zero))
+                throw new IOException("IOCTL_DISK_SET_DRIVE_LAYOUT_EX", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+            DeviceIoControl(h, 0x00070140 /*IOCTL_DISK_UPDATE_PROPERTIES*/, null, 0, null, 0, out _, IntPtr.Zero);
+        }
+    }
+
     private static SafeFileHandle Open(string device) => CreateFileW(device, 0, 3 /*FILE_SHARE_READ|WRITE*/, IntPtr.Zero, 3 /*OPEN_EXISTING*/, 0, IntPtr.Zero);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]

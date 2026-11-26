@@ -10,6 +10,15 @@ English: [README.md](README.md)
 > Erprobung. Sicherung und Rückschreiben sind getestet, das Starten eines wiederhergestellten Windows noch nicht.
 > Behalte zusätzlich eine bewährte Sicherung deines Systems. Die Sicherung deiner Ordner ist davon nicht betroffen.
 
+<p align="center">
+  <img src="docs/screenshots/main-light-de.png" alt="Hauptfenster von TimeBackupBox im hellen Design: Backup-Volume mit ältestem, letztem und nächstem Backup, die gesicherten Ordner und die als Alpha gekennzeichnete Systemsicherung" width="520">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/timetravel-dark-de.png" alt="Zeitreise im dunklen Design: frühere Backups hinter der Ordneransicht gestapelt, rechts die Zeitleiste, unten „Wiederherstellen“" width="760">
+</p>
+
+Zweisprachig (Deutsch, wenn Windows auf Deutsch steht, sonst Englisch; `--lang de|en`), helles und dunkles Design.
 C#/WPF, .NET 10. Hervorgegangen aus „TimeBox“ (bis 1.0.1, damals auf dem Mac gebaut); seit 1.1.0 wird nur noch unter
 Windows entwickelt.
 

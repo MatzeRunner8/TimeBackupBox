@@ -21,7 +21,9 @@ internal static partial class Program
     private static int Main(string[] args)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); // OEM-Codepage für die Ausgaben von diskpart & Co.
-        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+        // UTF-8 für Umlaute; die Konsole gehört oft dem aufrufenden Programm, darum am Ende zurückstellen.
+        Encoding? originalEncoding = null;
+        try { originalEncoding = Console.OutputEncoding; Console.OutputEncoding = new UTF8Encoding(false); } catch { }
         var lang = Value(args, "--lang");
         Loc.German = lang != null ? lang.StartsWith("de", StringComparison.OrdinalIgnoreCase) : (GetUserDefaultUILanguage() & 0x3FF) == 0x07;
         System.Globalization.CultureInfo.CurrentCulture = Loc.Culture; // Zahlen wie „1.234“ auch ohne Sprachdaten
@@ -41,6 +43,10 @@ internal static partial class Program
         {
             Ui.Error(Loc.T("Unerwarteter Fehler: ", "Unexpected error: ") + ex);
             return 1;
+        }
+        finally
+        {
+            try { if (originalEncoding != null) Console.OutputEncoding = originalEncoding; } catch { }
         }
     }
 

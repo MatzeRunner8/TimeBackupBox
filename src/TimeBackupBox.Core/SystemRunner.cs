@@ -162,23 +162,38 @@ public static class SystemRunner
     {
         try
         {
+            // „C shortnames-disabled=1 id=444D494F…“: id ist die Partitionskennung aus MountedDevices (GPT: „DMIO:ID:“ +
+            // Partitions-GUID, MBR: Signatur + Startversatz) – die Wiederherstellung gibt sie der neuen Partition.
             var lines = sources.Select(Path.GetPathRoot).Where(r => r is { Length: 3 }).Distinct(StringComparer.OrdinalIgnoreCase)
-                .Select(r => $"{r![0]} shortnames-disabled={FileOps.ShortNamesDisabled(r) switch { true => "1", false => "0", null => "?" }}");
+                .Select(r => $"{r![0]} shortnames-disabled={FileOps.ShortNamesDisabled(r) switch { true => "1", false => "0", null => "?" }}"
+                             + (Disks.MountedDevicesId(r) is { } id ? " id=" + Convert.ToHexString(id) : ""));
             File.WriteAllLines(Path.Combine(snapshot, VolumeSettingsFile), lines);
         }
         catch (Exception ex) { Log.Write(Loc.T("Laufwerkseinstellungen nicht gesichert: ", "Volume settings not saved: ") + ex.Message); }
     }
 
-    /// <summary>Gesicherte 8.3-Einstellung eines Laufwerks aus <see cref="VolumeSettingsFile"/>; null, wenn unbekannt.</summary>
-    public static bool? ShortNamesDisabledIn(string snapshot, string root)
+    /// <summary>Ein Wert aus <see cref="VolumeSettingsFile"/> für ein Laufwerk („shortnames-disabled“, „id“); null, wenn unbekannt.</summary>
+    public static string? VolumeSetting(string snapshot, string root, string key)
     {
         try
         {
             var file = Path.Combine(snapshot, VolumeSettingsFile);
             if (!File.Exists(file)) return null;
             var line = File.ReadLines(file).FirstOrDefault(l => l.StartsWith(root[..1] + " ", StringComparison.OrdinalIgnoreCase));
-            return line?.EndsWith("=1") == true ? true : line?.EndsWith("=0") == true ? false : null;
+            return line?.Split(' ', StringSplitOptions.RemoveEmptyEntries).Skip(1).Select(t => t.Split('=', 2))
+                .FirstOrDefault(kv => kv.Length == 2 && kv[0].Equals(key, StringComparison.OrdinalIgnoreCase))?[1];
         }
+        catch { return null; }
+    }
+
+    /// <summary>Gesicherte 8.3-Einstellung eines Laufwerks; null, wenn unbekannt.</summary>
+    public static bool? ShortNamesDisabledIn(string snapshot, string root) =>
+        VolumeSetting(snapshot, root, "shortnames-disabled") switch { "1" => true, "0" => false, _ => null };
+
+    /// <summary>Gesicherte Partitionskennung eines Laufwerks (wie in MountedDevices); null, wenn unbekannt.</summary>
+    public static byte[]? VolumeIdIn(string snapshot, string root)
+    {
+        try { return VolumeSetting(snapshot, root, "id") is { } hex ? Convert.FromHexString(hex) : null; }
         catch { return null; }
     }
 

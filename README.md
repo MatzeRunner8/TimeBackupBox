@@ -10,6 +10,10 @@ Deutsch: [README.de.md](README.de.md)
 > and writing back are tested; starting a restored Windows has not been proven yet. Keep a proven backup of your system
 > as well. Backing up your folders is not affected.
 
+<p align="center">
+  <img src="docs/screenshots/main-light-en.png" alt="TimeBackupBox main window in light mode: backup disk with oldest, latest and next backup, the backed-up folders and the whole-system backup marked alpha" width="520">
+</p>
+
 ## Features
 
 - Hourly, daily, weekly or manual backups, from the tray; also on battery if you want
@@ -28,6 +32,10 @@ Deutsch: [README.de.md](README.de.md)
   short names, run by a system service – the basis for restoring the complete PC
 - **Rescue drive (alpha):** a USB stick based on the PC's own Windows Recovery Environment that restores a system backup
   onto an empty or new disk and makes it bootable again
+
+<p align="center">
+  <img src="docs/screenshots/timetravel-dark-en.png" alt="Time travel in dark mode: earlier backups stacked behind the folder view, a timeline on the right, Restore button at the bottom" width="760">
+</p>
 
 ## How it works
 
