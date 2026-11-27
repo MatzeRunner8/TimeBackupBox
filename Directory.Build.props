@@ -17,6 +17,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <SatelliteResourceLanguages>de;en</SatelliteResourceLanguages>
     <Deterministic>true</Deterministic>
+    <!-- Keine lokalen Pfade (Benutzername, Ordner) in den veröffentlichten Dateien: Quell- und PDB-Pfade abbilden. -->
+    <PathMap>$(MSBuildThisFileDirectory)=X:\TimeBackupBox\</PathMap>
     <!-- Keine NuGet-Pakete im Projekt; die Sicherheitsprüfung bräuchte nur unnötig Netz (und scheitert an der Firewall). -->
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
