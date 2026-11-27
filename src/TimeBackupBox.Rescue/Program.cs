@@ -31,7 +31,9 @@ internal static partial class Program
         try
         {
             if (Value(args, "--make-stick") is { } disk)
-                return StickMaker.Run(int.Parse(disk), long.TryParse(Value(args, "--expect-size"), out var size) ? size : 0, wait: !args.Contains("--no-wait"));
+                // --allow-fixed-disk: nur für den Test in einer VM (deren Platten gelten nie als USB-Stick), nur mit --expect-size.
+                return StickMaker.Run(int.Parse(disk), long.TryParse(Value(args, "--expect-size"), out var size) ? size : 0, wait: !args.Contains("--no-wait"),
+                                      anyBus: args.Contains("--allow-fixed-disk"));
             if (args.Contains("--list")) { Wizard.List(); return 0; }
             if (Value(args, "--probe-hive") is { } hive) { FileOps.EnablePrivileges(); return Wizard.ProbeHive(hive); }
             var test = args.Contains("--test");

@@ -296,6 +296,10 @@ Check(clsRun.Success && clsRun.Info!.SkippedInUse == 1, $"gesperrte Datei als â€
 Check(clsRun.ProblemCount == 2 && clsRun.Problems.Contains(denied.FullName) && clsRun.Problems.Contains(Path.Combine(root, "fehlt")),
     $"kein Zugriff und fehlende Quelle sind Probleme: {clsRun.ProblemCount} [{string.Join("; ", clsRun.Problems)}]");
 Check(clsRun.SkippedFiles.Count > 0 && !clsRun.SkippedFiles[0].Contains("offen.db"), "Probleme stehen im Protokoll vor geÃ¶ffneten Dateien");
+var noneDest = Path.Combine(root, "ziel-keine-quelle"); Directory.CreateDirectory(noneDest);
+var noneRun = new BackupEngine(new BackupOptions { Destination = noneDest, Sources = [Path.Combine(root, "fehlt")], Machine = "NONE", MinFreeBytes = 0, Clock = () => clock }).Run();
+Check(!noneRun.Success && noneRun.Error?.Contains("Quellen") == true && !new BackupStore(noneDest, "NONE").List().Any(),
+    $"ohne eine einzige gefundene Quelle kein (leeres) Backup: {noneRun.Error}");
 
 // 13. Reparse-Punkte und OneDrive (Punkt 7)
 Check(ExclusionRules.HoldsData(0x9000001A) && ExclusionRules.HoldsData(0x9000601A) && ExclusionRules.HoldsData(0x80000017), "Cloud- und WOF-Tags enthalten Daten");

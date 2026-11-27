@@ -225,6 +225,9 @@ public sealed class BackupEngine
                 }
                 else Skip(src, Loc.T("Quelle nicht gefunden", "Source not found"), SkipKind.Missing);
             }
+            // Ohne eine einzige gefundene Quelle wäre das Backup leer – und als Basis müsste das nächste alles neu kopieren.
+            if (sources.Count == 0 && wanted.Count > 0)
+                throw new IOException(Loc.T("Keine der zu sichernden Quellen wurde gefunden: ", "None of the sources to back up was found: ") + string.Join(", ", wanted));
             if (_resuming) RemoveStaleSources(work, sources);
 
             Phase(Loc.T("Backup wird abgeschlossen …", "Finishing backup…"));

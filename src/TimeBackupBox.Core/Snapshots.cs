@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace TimeBackupBox.Core;
 
 /// <summary>Eingefrorener Stand eines Volumes, aus dem ein Backup liest. Solange er offen ist, ändert sich darin nichts –
@@ -17,7 +19,7 @@ public interface ISnapshotProvider
 /// <summary>Schattenkopie (VSS) über WMI, wie „wmic shadowcopy call create“ – das geht auch auf Windows 10/11 für
 /// Arbeitsplätze, braucht aber Administratorrechte. Angelegte Kopien werden in einer Datei vermerkt, damit nach einem
 /// Absturz keine liegen bleibt (sie belegten sonst Platz im Schattenkopie-Speicher von C:).</summary>
-public sealed class VssSnapshotProvider(string registryFile) : ISnapshotProvider
+public sealed partial class VssSnapshotProvider(string registryFile) : ISnapshotProvider
 {
     public IVolumeSnapshot Create(string volumeRoot)
     {
@@ -35,8 +37,9 @@ public sealed class VssSnapshotProvider(string registryFile) : ISnapshotProvider
         {
             dynamic shadow = services.Get($"Win32_ShadowCopy.ID='{id}'");
             string device = shadow.DeviceObject;
-            Log.Write(Loc.T($"Schattenkopie von {volumeRoot} angelegt: {device}", $"Shadow copy of {volumeRoot} created: {device}"));
-            return new Snapshot(this, id, device.TrimEnd('\\') + "\\");
+            var root = Expose(id, device);
+            Log.Write(Loc.T($"Schattenkopie von {volumeRoot} angelegt: {device} → {root}", $"Shadow copy of {volumeRoot} created: {device} → {root}"));
+            return new Snapshot(this, id, root);
         }
         catch
         {
@@ -55,8 +58,41 @@ public sealed class VssSnapshotProvider(string registryFile) : ISnapshotProvider
         }
     }
 
+    /// <summary>.NET kürzt bei „\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\“ den abschließenden „\“ (für .NET ist dort
+    /// nur „\\?\GLOBALROOT\“ die Wurzel). Dann zeigt der Pfad auf das Gerät statt auf das Wurzelverzeichnis, und ein ganzes
+    /// Laufwerk als Quelle („C:\“, wie bei der Systemsicherung) wäre „nicht gefunden“. Unter einem eigenen Gerätenamen
+    /// („\\?\TimeBackupBox_VSS_…\“) ist die Wurzel auch für .NET eine Wurzel; Unterordner gehen auf beiden Wegen.</summary>
+    private static string Expose(string id, string device)
+    {
+        const string prefix = @"\\?\GLOBALROOT";
+        var target = (device.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? device[prefix.Length..] : device).TrimEnd('\\');
+        if (target.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase) && DefineDosDeviceW(DddRawTargetPath, DosName(id), target))
+            return $@"\\?\{DosName(id)}\";
+        Log.Write(Loc.T($"Eigener Gerätename für die Schattenkopie nicht angelegt ({Marshal.GetLastPInvokeError()}) – ein ganzes Laufwerk als Quelle wird dann nicht gefunden.",
+                        $"Own device name for the shadow copy not created ({Marshal.GetLastPInvokeError()}) – a whole drive as a source will not be found."));
+        return device.TrimEnd('\\') + "\\";
+    }
+
+    private static string DosName(string id) => "TimeBackupBox_VSS_" + id.Trim('{', '}');
+
+    private static void Unexpose(string id)
+    {
+        var buffer = new char[1024];
+        if (QueryDosDeviceW(DosName(id), buffer, buffer.Length) > 0) DefineDosDeviceW(DddRawTargetPath | DddRemoveDefinition, DosName(id), null);
+    }
+
+    private const int DddRawTargetPath = 1, DddRemoveDefinition = 2;
+
+    [LibraryImport("kernel32.dll", EntryPoint = "DefineDosDeviceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DefineDosDeviceW(int flags, string name, string? target);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryDosDeviceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial int QueryDosDeviceW(string name, [Out] char[] target, int max);
+
     private void Delete(string id)
     {
+        try { Unexpose(id); } catch { }
         try { ((dynamic)Connect()).Get($"Win32_ShadowCopy.ID='{id}'").Delete_(); }
         catch (Exception ex) { Log.Write(Loc.T($"Schattenkopie {id} nicht entfernt: {ex.Message}", $"Shadow copy {id} not removed: {ex.Message}")); }
         Remember(id, add: false);

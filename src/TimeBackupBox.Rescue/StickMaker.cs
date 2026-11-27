@@ -13,12 +13,12 @@ namespace TimeBackupBox.Rescue;
 internal static partial class StickMaker
 {
     /// <param name="expectedSize">Größe, die die App für diesen Datenträger angezeigt hat (0 = nicht prüfen)</param>
-    public static int Run(int diskNumber, long expectedSize, bool wait)
+    public static int Run(int diskNumber, long expectedSize, bool wait, bool anyBus = false)
     {
         Ui.Title($"TimeBackupBox – {Loc.T("Rettungsstick erstellen", "Create rescue drive")} {Program.Version} – Alpha");
         try
         {
-            Make(diskNumber, expectedSize);
+            Make(diskNumber, expectedSize, anyBus);
             Ui.Ok(Loc.T("Der Rettungsstick ist fertig. Zum Wiederherstellen den PC vom Stick starten (Boot-Menü, oft F12, F11, F8 oder Esc).",
                         "The rescue drive is ready. To restore, start the PC from the drive (boot menu, often F12, F11, F8 or Esc)."));
             return 0;
@@ -34,8 +34,9 @@ internal static partial class StickMaker
         }
     }
 
-    private static void Make(int diskNumber, long expectedSize)
+    private static void Make(int diskNumber, long expectedSize, bool anyBus)
     {
+        if (anyBus && expectedSize <= 0) throw new ArgumentException("--allow-fixed-disk " + Loc.T("nur zusammen mit --expect-size", "only together with --expect-size"));
         if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException(Loc.T("Dafür braucht es Administratorrechte.", "This needs administrator rights."));
         FileOps.EnablePrivileges(); // Backup-Recht: WinRE liegt auf einer Partition, die nur SYSTEM lesen darf
@@ -44,7 +45,7 @@ internal static partial class StickMaker
         if (expectedSize > 0 && disk.Size != expectedSize)
             throw new InvalidOperationException(Loc.T($"Unter Nummer {diskNumber} steckt inzwischen ein anderer Datenträger ({disk.Describe()}). Zur Sicherheit wurde nichts gelöscht.",
                                                       $"Number {diskNumber} is now a different disk ({disk.Describe()}). For safety nothing was erased."));
-        if (RescueMedia.Unsuitable(disk) is { } why) throw new InvalidOperationException(Loc.T($"Datenträger {diskNumber} ist ungeeignet: {why}.", $"Disk {diskNumber} is unsuitable: {why}."));
+        if (RescueMedia.Unsuitable(disk, anyBus: anyBus) is { } why) throw new InvalidOperationException(Loc.T($"Datenträger {diskNumber} ist ungeeignet: {why}.", $"Disk {diskNumber} is unsuitable: {why}."));
         Ui.Info(Loc.T("Ziel: ", "Target: ") + disk.Describe());
         if (!Disks.IsUefi())
             Ui.Warn(Loc.T("Hinweis: Dieser PC startet im alten BIOS-Modus. Der Rettungsstick startet nur auf PCs mit UEFI.",
@@ -57,7 +58,7 @@ internal static partial class StickMaker
             // Datenträger dieselbe Nummer bekommen haben könnte.
             Ui.Step(Loc.T($"Datenträger {diskNumber} wird gelöscht und eingerichtet …", $"Erasing and setting up disk {diskNumber} …"));
             var winre = FindWinRe(); // vor dem Löschen: ohne WinRE kein Stick, und der USB-Stick bleibt, wie er war
-            var stick = Partition(disk);
+            var stick = Partition(disk, anyBus);
 
             Ui.Step(Loc.T("Windows-Wiederherstellungsumgebung (WinRE) wird kopiert …", "Copying the Windows Recovery Environment (WinRE) …"));
             var original = Path.Combine(stick, RescueMedia.WinReCopy); // unverändert: kommt nach einer Wiederherstellung zurück ins Windows
@@ -224,13 +225,13 @@ internal static partial class StickMaker
 
     /// <summary>Stick löschen: MBR mit einer FAT32-Partition (das starten alle UEFI-PCs von USB; FAT32 trägt höchstens
     /// 32 GB, der Rest eines größeren Sticks bleibt frei).</summary>
-    private static string Partition(DiskInfo disk)
+    private static string Partition(DiskInfo disk, bool anyBus)
     {
         var letter = Disks.FreeLetters().FirstOrDefault();
         if (letter == default) throw new IOException(Loc.T("Kein freier Laufwerksbuchstabe.", "No free drive letter."));
         // Letzte Prüfung direkt vor dem Löschen: derselbe Datenträger, weiterhin geeignet?
         var now = Disks.List().FirstOrDefault(d => d.Number == disk.Number);
-        if (now == null || now.Identity != disk.Identity || RescueMedia.Unsuitable(now) != null)
+        if (now == null || now.Identity != disk.Identity || RescueMedia.Unsuitable(now, anyBus: anyBus) != null)
             throw new InvalidOperationException(Loc.T("Der Datenträger hat sich geändert. Zur Sicherheit wurde nichts gelöscht.", "The disk has changed. For safety nothing was erased."));
         var size = disk.Size > 32_000_000_000L ? " size=30000" : "";
         var script = $"select disk {disk.Number}\nclean\nconvert mbr\ncreate partition primary{size}\nformat quick fs=fat32 label=\"TBB-RETTUNG\"\nactive\nassign letter={letter}\nexit\n";

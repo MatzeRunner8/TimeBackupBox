@@ -14,12 +14,13 @@ public static class RescueMedia
 
     /// <summary>Warum ein Datenträger nicht zum Rettungsstick werden darf (er wird dabei vollständig gelöscht), sonst null.</summary>
     /// <param name="blocked">weitere gesperrte Datenträger, etwa der mit dem eingestellten Backup-Ziel</param>
-    public static string? Unsuitable(DiskInfo d, IEnumerable<int>? blocked = null)
+    /// <param name="anyBus">auch eingebaute Platten zulassen – nur für den Test in einer VM, deren Platten nie als USB gelten</param>
+    public static string? Unsuitable(DiskInfo d, IEnumerable<int>? blocked = null, bool anyBus = false)
     {
         // Erst die schnellen Prüfungen, zuletzt die Suche nach Backups (die liest Ordner).
         if (Disks.DisksOf(Environment.SystemDirectory).Contains(d.Number)) return Loc.T("enthält das laufende Windows", "holds the running Windows");
         if (blocked?.Contains(d.Number) == true) return Loc.T("enthält Backups", "holds backups");
-        if (!(d.IsUsb || d.Removable || d.BusType is 12 or 13 || d.IsVirtual)) return Loc.T("kein USB-Stick oder Wechseldatenträger", "not a USB drive or removable disk");
+        if (!anyBus && !(d.IsUsb || d.Removable || d.BusType is 12 or 13 || d.IsVirtual)) return Loc.T("kein USB-Stick oder Wechseldatenträger", "not a USB drive or removable disk");
         if (d.Size < MinSize) return Loc.T("zu klein (mindestens 4 GB)", "too small (at least 4 GB)");
         // Was Windows nicht lesen kann (BitLocker-gesperrt, Linux, beschädigt), könnte ebenso Backups oder andere Daten tragen.
         if (d.UnreadablePartitions > 0) return Loc.T("enthält Partitionen, die Windows nicht lesen kann", "holds partitions Windows cannot read");
