@@ -330,21 +330,24 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
                 else if (test) { clone = Guid.NewGuid(); Ui.Log.Add($"Test: Kennung {guid} ist vergeben (laufendes Windows) – Ersatz {clone}"); }
                 else Ui.Log.Add($"Partitionskennung {guid} ist schon vergeben (alte Platte noch angeschlossen?) – Laufwerksbuchstabe über die Registry");
             }
-            var head = $"select disk {disk}\nclean\nconvert gpt\ncreate partition efi size=300\nformat quick fs=fat32 label=\"System\"\nassign letter={s}\n" +
-                       "create partition msr size=16\ncreate partition primary\n";
+            // diskpart legt beim Umwandeln eines leeren Datenträgers schon selbst eine MSR-Partition an – dann keine zweite.
+            // Die Partitionsnummern sind deshalb nicht fest: die Windows-Partition ist mal Nr. 3, mal Nr. 4.
+            Run($"select disk {disk}\nclean\nconvert gpt\nexit\n");
+            var hasMsr = Disks.GptPartitions(disk).Any(p => p.Type == Disks.GptMsr);
+            var head = $"select disk {disk}\ncreate partition efi size=300\nformat quick fs=fat32 label=\"System\"\nassign letter={s}\n" +
+                       (hasMsr ? "" : "create partition msr size=16\n") + "create partition primary\n";
             var format = $"format quick fs=ntfs label=\"Windows\"\nassign letter={w}\nexit\n";
             if (clone is { } id)
             {
                 Run(head + "exit\n");
-                Disks.SetGptPartitionId(disk, id);
-                Ui.Log.Add($"Partitionskennung der Windows-Partition: {id}");
-                // Windows baut das Volume der geänderten Partition neu auf; bis dahin meldet diskpart „kein Volume“.
+                var number = Disks.SetGptPartitionId(disk, id);
+                Ui.Log.Add($"Partitionskennung der Windows-Partition: {id} (Partition {number})");
                 for (var attempt = 1; ; attempt++)
                 {
-                    Thread.Sleep(attempt * 2000);
-                    var (code, output) = Shell.Diskpart($"rescan\nselect disk {disk}\nselect partition 3\n" + format);
+                    Thread.Sleep(attempt * 1000);
+                    var (code, output) = Shell.Diskpart($"rescan\nselect disk {disk}\nselect partition {number}\n" + format);
                     if (code == 0) break;
-                    if (attempt == 5) throw new IOException(Loc.T("Einrichten des Datenträgers fehlgeschlagen (diskpart): ", "Setting up the disk failed (diskpart): ") + Shell.Tail(output));
+                    if (attempt == 3) throw new IOException(Loc.T("Einrichten des Datenträgers fehlgeschlagen (diskpart): ", "Setting up the disk failed (diskpart): ") + Shell.Tail(output));
                 }
             }
             else Run(head + format);
@@ -539,8 +542,7 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         var source = $"\"{windows}Windows\"";
         var target = uefi ? $"/s {system!.TrimEnd('\\')} /f UEFI" : $"/s {windows.TrimEnd('\\')} /f BIOS";
         // Im Test am laufenden PC die Firmware-Starteinträge nie anfassen; im Rettungssystem soll der neue Eintrag hinein.
-        // Im Test am laufenden PC: dessen Startkonfiguration ist geladen, daher /offline (sonst Namenskollision), und /nofirmwaresync.
-        var extra = test ? " /offline /nofirmwaresync" : "";
+        var extra = test ? " /nofirmwaresync" : "";
         // Startmanager derselben Generation wie der, mit dem der Stick gerade gestartet ist: Startete der PC mit dem
         // Startmanager der neuen Zertifikate (ab 2023), vertraut seine Firmware ihnen sicher; startete er mit dem von 2011,
         // vielleicht nicht – dann den bisherigen, den sie gerade akzeptiert hat.
@@ -553,7 +555,19 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             done = code == 0;
             if (!done) Ui.Log.Add("bcdboot /bootex: " + Shell.Tail(output, 2) + " – ohne /bootex");
         }
-        if (!done) Shell.Must("bcdboot.exe", $"{source} {target} /v{extra}", Loc.T("Startdateien nicht angelegt", "Boot files not created"));
+        if (!done)
+        {
+            var (code, output) = Shell.Run("bcdboot.exe", $"{source} {target} /v{extra}");
+            if (code != 0 && test && output.Contains("c0000035"))
+            {
+                // Ohne Firmware-Abgleich lädt bcdboot die neue Startkonfiguration unter dem Namen, unter dem die des laufenden
+                // PCs hängt (BCD00000000) – die Startdateien sind kopiert, nur die Konfiguration fehlt. Im Rettungssystem
+                // läuft bcdboot mit Firmware-Abgleich, dort tritt das nicht auf.
+                Ui.Log.Add("Test: bcdboot kann am laufenden PC ohne Firmware-Abgleich keine Startkonfiguration anlegen (Namenskollision, c0000035) – im Rettungssystem nicht der Fall");
+                return;
+            }
+            if (code != 0) throw new InvalidOperationException($"{Loc.T("Startdateien nicht angelegt", "Boot files not created")} (bcdboot.exe, {code}): {Shell.Tail(output)}");
+        }
         var settings = Path.Combine(snapshot, SystemRunner.BootSettingsFile);
         if (!File.Exists(settings)) return;
         var bcd = uefi ? Path.Combine(system!, @"EFI\Microsoft\Boot\BCD") : Path.Combine(windows, @"Boot\BCD");

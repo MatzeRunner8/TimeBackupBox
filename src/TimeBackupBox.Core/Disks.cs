@@ -65,7 +65,7 @@ public static unsafe partial class Disks
 
     private static readonly Guid GptUnused = Guid.Empty;
     private static readonly Guid GptEsp = new("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
-    private static readonly Guid GptMsr = new("e3c9e316-0b5c-4db8-817d-f92df00215ae");
+    public static readonly Guid GptMsr = new("e3c9e316-0b5c-4db8-817d-f92df00215ae");
     private static readonly Guid GptRecovery = new("de94bba4-06d1-4d40-a16a-bfd50179d6ac");
 
     /// <summary>Partitionen mit Daten laut Partitionstabelle (DRIVE_LAYOUT_INFORMATION_EX): ohne leere Einträge, erweiterte
@@ -198,6 +198,26 @@ public static unsafe partial class Disks
 
     private static readonly Guid GptBasicData = new("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7");
 
+    /// <summary>Partitionen eines GPT-Datenträgers in Tabellenreihenfolge: Nummer (wie bei diskpart), Typ und Kennung.</summary>
+    public static List<(int Number, Guid Type, Guid Id)> GptPartitions(int disk)
+    {
+        var list = new List<(int, Guid, Guid)>();
+        using var h = Open($@"\\.\PhysicalDrive{disk}");
+        if (h.IsInvalid) return list;
+        var layout = new byte[48 + 144 * 128];
+        fixed (byte* l = layout)
+        {
+            if (!DeviceIoControl(h, 0x00070050, null, 0, l, (uint)layout.Length, out _, IntPtr.Zero) || *(int*)l != 1) return list;
+            var count = Math.Min(*(int*)(l + 4), 128);
+            for (var i = 0; i < count; i++)
+            {
+                var p = l + 48 + 144 * i;
+                list.Add((*(int*)(p + 24), new Guid(new ReadOnlySpan<byte>(p + 32, 16)), new Guid(new ReadOnlySpan<byte>(p + 48, 16))));
+            }
+        }
+        return list;
+    }
+
     /// <summary>Partitions-GUIDs aller GPT-Partitionen aller Datenträger (um doppelte Kennungen zu vermeiden).</summary>
     public static List<(int Disk, Guid Id)> GptPartitionIds()
     {
@@ -234,8 +254,9 @@ public static unsafe partial class Disks
 
     /// <summary>Gibt der größten Daten-Partition eines GPT-Datenträgers die gewünschte Partitions-GUID (wie die alte
     /// Windows-Partition): Windows erkennt sie dann über HKLM\SYSTEM\MountedDevices als sein bisheriges C: wieder, samt
-    /// Volume-Kennung – ganz ohne Eingriff in die Registry. Vor dem Formatieren aufrufen. Braucht Adminrechte.</summary>
-    public static void SetGptPartitionId(int disk, Guid id)
+    /// Volume-Kennung – ganz ohne Eingriff in die Registry. Vor dem Formatieren aufrufen. Braucht Adminrechte.
+    /// Gibt die Nummer der Partition zurück (für „select partition“).</summary>
+    public static int SetGptPartitionId(int disk, Guid id)
     {
         using var h = CreateFileW($@"\\.\PhysicalDrive{disk}", 0xC0000000 /*GENERIC_READ|WRITE*/, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (h.IsInvalid) throw new IOException(Loc.T($"Datenträger {disk} nicht beschreibbar.", $"Disk {disk} not writable."), new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
@@ -259,6 +280,8 @@ public static unsafe partial class Disks
                 throw new IOException("IOCTL_DISK_SET_DRIVE_LAYOUT_EX", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
             DeviceIoControl(h, 0x00070140 /*IOCTL_DISK_UPDATE_PROPERTIES*/, null, 0, null, 0, out _, IntPtr.Zero);
         }
+        var number = GptPartitions(disk).FirstOrDefault(p => p.Id == id).Number;
+        return number > 0 ? number : throw new IOException(Loc.T("Die geänderte Partitionskennung ist nicht angekommen.", "The changed partition ID did not take effect."));
     }
 
     private static SafeFileHandle Open(string device) => CreateFileW(device, 0, 3 /*FILE_SHARE_READ|WRITE*/, IntPtr.Zero, 3 /*OPEN_EXISTING*/, 0, IntPtr.Zero);
