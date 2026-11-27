@@ -338,7 +338,14 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
                 Run(head + "exit\n");
                 Disks.SetGptPartitionId(disk, id);
                 Ui.Log.Add($"Partitionskennung der Windows-Partition: {id}");
-                Run($"select disk {disk}\nselect partition 3\n" + format);
+                // Windows baut das Volume der geänderten Partition neu auf; bis dahin meldet diskpart „kein Volume“.
+                for (var attempt = 1; ; attempt++)
+                {
+                    Thread.Sleep(attempt * 2000);
+                    var (code, output) = Shell.Diskpart($"rescan\nselect disk {disk}\nselect partition 3\n" + format);
+                    if (code == 0) break;
+                    if (attempt == 5) throw new IOException(Loc.T("Einrichten des Datenträgers fehlgeschlagen (diskpart): ", "Setting up the disk failed (diskpart): ") + Shell.Tail(output));
+                }
             }
             else Run(head + format);
             if (!Directory.Exists(windows)) throw new IOException(Loc.T("Die neue Windows-Partition ist nicht erreichbar.", "The new Windows partition is not reachable."));
