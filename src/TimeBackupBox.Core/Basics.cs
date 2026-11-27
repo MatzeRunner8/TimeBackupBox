@@ -46,6 +46,20 @@ public static class Loc
         if (d.Date == today.AddDays(-1)) return T("Gestern, ", "Yesterday, ") + time;
         return d.ToString(German ? "d. MMMM yyyy" : "MMMM d, yyyy", Culture) + ", " + time;
     }
+
+    /// <summary>Datum mitten im Satz: „von heute, 14:05“, „von gestern, 09:00“, „vom 12. November 2026, 18:00“
+    /// (englisch „from today, 2:05 PM“ …).</summary>
+    public static string From(DateTime d, DateTime? now = null)
+    {
+        var today = (now ?? DateTime.Now).Date;
+        var time = d.ToString("t", Culture);
+        if (d.Date == today) return T("von heute, ", "from today, ") + time;
+        if (d.Date == today.AddDays(-1)) return T("von gestern, ", "from yesterday, ") + time;
+        return T("vom ", "from ") + Date(d, now);
+    }
+
+    /// <summary>„Backup von heute, 14:05“, „Backup vom 12. November 2026, 18:00“ …</summary>
+    public static string BackupOf(DateTime d, DateTime? now = null) => "Backup " + From(d, now);
 }
 
 public static class Paths

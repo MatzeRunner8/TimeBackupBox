@@ -164,6 +164,12 @@ Check(st.NextBackup(now) == now.AddMinutes(14), "nach Fehler 15 min Pause");
 st.Frequency = Frequency.Manual;
 Check(st.NextBackup(now) == null, "manuell: kein Termin");
 Check(Loc.Size(1_500_000) == "1,5 MB", "Größe deutsch: " + Loc.Size(1_500_000));
+{
+    var day = new DateTime(2026, 11, 27, 15, 0, 0);
+    var d1 = Loc.BackupOf(day.AddHours(-1), day); var d2 = Loc.BackupOf(day.AddDays(-1), day); var d3 = Loc.BackupOf(new DateTime(2026, 11, 12, 18, 0, 0), day);
+    Check(d1 == "Backup von heute, 14:00" && d2 == "Backup von gestern, 15:00" && d3 == "Backup vom 12. November 2026, 18:00",
+        $"Datum mitten im Satz: {d1} | {d2} | {d3}");
+}
 var ns = BackupEngine.NormalizeSources([src, Path.Combine(src, "Dokumente"), src + Path.DirectorySeparatorChar, Path.Combine(root, "anders")]);
 Check(ns.Count == 2 && ns[0] == src, "doppelte und verschachtelte Quellen zusammengefasst: " + string.Join(" ; ", ns));
 Check(!Paths.IsSameOrInside(src + "X", src) && Paths.IsSameOrInside(Path.Combine(src, "a"), src), "„liegt in“ unterscheidet ähnliche Namen");

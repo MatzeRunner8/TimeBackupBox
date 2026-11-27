@@ -197,8 +197,8 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         Ui.Info();
         Ui.Warn(Loc.T($"ACHTUNG: Datenträger {target.Describe()} wird vollständig gelöscht.", $"WARNING: disk {target.Describe()} will be erased completely."));
         if (target.DataPartitions > 0) Ui.Warn(Loc.T("Auf ihm liegen Partitionen mit Daten – sie gehen verloren.", "It holds partitions with data – they will be lost."));
-        Ui.Warn(Loc.T($"Danach kommt dorthin das Windows aus der Sicherung vom {Loc.Date(backup.Date)} ({backup.Machine}).",
-                      $"Then the Windows from the backup of {Loc.Date(backup.Date)} ({backup.Machine}) goes there."));
+        Ui.Warn(Loc.T($"Danach kommt dorthin das Windows aus der Sicherung {Loc.From(backup.Date)} ({backup.Machine}).",
+                      $"Then the Windows from the backup {Loc.From(backup.Date)} ({backup.Machine}) goes there."));
         if (Ui.Ask(Loc.T($"Zur Bestätigung die Datenträgernummer {target.Number} eingeben (alles andere bricht ab):",
                          $"To confirm, enter the disk number {target.Number} (anything else cancels):")) != target.Number.ToString())
         {

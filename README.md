@@ -34,7 +34,7 @@ Deutsch: [README.de.md](README.de.md)
   onto an empty or new disk and makes it bootable again
 
 <p align="center">
-  <img src="docs/screenshots/timetravel-dark-en.png" alt="Time travel in dark mode: earlier backups stacked behind the folder view, a timeline on the right, Restore button at the bottom" width="760">
+  <img src="docs/screenshots/timetravel-dark-en.png" alt="Time travel in dark mode: the Documents folder in today's backup, earlier backups stacked behind it, a timeline on the right, Restore button at the bottom" width="100%">
 </p>
 
 ## How it works

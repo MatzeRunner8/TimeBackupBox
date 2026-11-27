@@ -15,7 +15,7 @@ English: [README.md](README.md)
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/timetravel-dark-de.png" alt="Zeitreise im dunklen Design: frühere Backups hinter der Ordneransicht gestapelt, rechts die Zeitleiste, unten „Wiederherstellen“" width="760">
+  <img src="docs/screenshots/timetravel-dark-de.png" alt="Zeitreise im dunklen Design: der Ordner Dokumente im Backup von heute, dahinter frühere Backups gestapelt, rechts die Zeitleiste, unten „Wiederherstellen“" width="100%">
 </p>
 
 Zweisprachig (Deutsch, wenn Windows auf Deutsch steht, sonst Englisch; `--lang de|en`), helles und dunkles Design.
@@ -50,6 +50,8 @@ installer\Setup.cs       Installer (.NET Framework 4, C# 5, übersetzt mit dem i
 ```
 
 ## Installieren
+Noch ist kein Release veröffentlicht – selbst bauen, siehe „Entwickeln“.
+
 `TimeBackupBox-Setup.exe` installiert seit 1.4 für alle Benutzer nach `C:\Program Files\TimeBackupBox`, ohne
 .NET-Download (die eigenständige Fassung ist eingebettet). Er startet ohne Adminrechte und fragt einmal per UAC nach ihnen,
 nur für den Teil, der den ganzen PC betrifft: Programmordner, die geplante Aufgabe „TimeBackupBox Engine“ für die
@@ -181,3 +183,10 @@ Status und Protokoll des Dienstes in `%ProgramData%\TimeBackupBox\engine`.
 Beim ersten Start übernimmt TimeBackupBox `%AppData%\TimeBox` (Einstellungen, Protokoll) und entfernt den alten
 Autostart-Eintrag. Eine Ablage `TimeBox.backupdb` auf dem Backup-Volume wird beim ersten Zugriff in
 `TimeBackupBox.backupdb` umbenannt; ein dort abgebrochenes Backup wird fortgesetzt.
+
+## Hintergrund
+TimeBackupBox folgt den Ideen von Time Machine – Aufbau der Ablage, Ausdünnungsregeln und die Zeitreise-Ansicht –, ist
+aber ein eigenständiges Programm mit eigenem Code für Windows. Es enthält keinen Apple-Code.
+
+## Lizenz
+MIT, siehe [LICENSE](LICENSE).

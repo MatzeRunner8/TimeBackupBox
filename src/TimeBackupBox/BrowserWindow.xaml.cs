@@ -292,7 +292,7 @@ public partial class BrowserWindow : Window
         var items = (FileList.ItemsSource as IEnumerable<Entry>)?.ToList() ?? [];
         var sel = FileList.SelectedItems.Count;
         StatusText.Text = (sel > 0 ? Loc.T($"{sel} von {items.Count} ausgewählt", $"{sel} of {items.Count} selected") : Loc.T($"{items.Count} Objekte", $"{items.Count} items"))
-                          + (_current == null ? Loc.T(" · Jetzt (Festplatte)", " · Now (disk)") : " · " + Loc.T("Backup vom ", "Backup from ") + Loc.Date(_current.Date));
+                          + (_current == null ? Loc.T(" · Jetzt (Festplatte)", " · Now (disk)") : " · " + Loc.BackupOf(_current.Date));
         RestoreButton.IsEnabled = _current != null && sel > 0;
         MenuRestore.IsEnabled = MenuRestoreTo.IsEnabled = _current != null && sel > 0;
     }

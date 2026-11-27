@@ -103,7 +103,7 @@
                                                 </DataTemplate>
                                             </GridViewColumn.CellTemplate>
                                         </GridViewColumn>
-                                        <GridViewColumn Header="{l:L de='Geändert', en='Modified'}" Width="170" DisplayMemberBinding="{Binding ModifiedText}"/>
+                                        <GridViewColumn Header="{l:L de='Geändert', en='Modified'}" Width="240" DisplayMemberBinding="{Binding ModifiedText}"/>
                                         <GridViewColumn Header="{l:L de='Größe', en='Size'}" Width="100" DisplayMemberBinding="{Binding SizeText}"/>
                                         <GridViewColumn Header="{l:L de='Art', en='Kind'}" Width="120" DisplayMemberBinding="{Binding Kind}"/>
                                     </GridView>

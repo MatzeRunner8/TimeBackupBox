@@ -525,8 +525,8 @@ public partial class MainWindow : Window
             Dialogs.Show(this, Loc.T("Während ein Backup läuft oder gelöscht wird, kann kein Backup gelöscht werden.", "Backups cannot be deleted while a backup is running or being deleted."), App.Title);
             return;
         }
-        if (Dialogs.Show(this, Loc.T($"Backup vom {Loc.Date(s.Date)} löschen?\n\nDateien, die auch in anderen Backups vorkommen, bleiben dort erhalten. Das Löschen kann nicht widerrufen werden.",
-                                        $"Delete the backup from {Loc.Date(s.Date)}?\n\nFiles that also appear in other backups stay there. This cannot be undone."),
+        if (Dialogs.Show(this, Loc.T($"{Loc.BackupOf(s.Date)} löschen?\n\nDateien, die auch in anderen Backups vorkommen, bleiben dort erhalten. Das Löschen kann nicht widerrufen werden.",
+                                        $"Delete the backup {Loc.From(s.Date)}?\n\nFiles that also appear in other backups stay there. This cannot be undone."),
                 App.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         Cursor = System.Windows.Input.Cursors.Wait;
         _s.DeleteBackup(new BackupStore(_listedFor), s, error =>
