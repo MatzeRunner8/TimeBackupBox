@@ -6,9 +6,9 @@ Explorer; unchanged files are NTFS hard links and take no extra space.
 
 Deutsch: [README.de.md](README.de.md)
 
-> **Alpha:** the system backup (whole C: drive) and restoring with the rescue drive are still being tested. Backing up
-> and writing back are tested; starting a restored Windows has not been proven yet. Keep a proven backup of your system
-> as well. Backing up your folders is not affected.
+> **Alpha:** the system backup (whole C: drive) and restoring with the rescue drive are still being tested. A first full
+> run in a virtual machine has passed – backup, rescue drive, restore onto an empty disk, and the restored Windows starts –
+> but not yet on real PCs. Keep a proven backup of your system as well. Backing up your folders is not affected.
 
 <p align="center">
   <img src="docs/screenshots/main-light-en.png" alt="TimeBackupBox main window in light mode: backup disk with oldest, latest and next backup, the backed-up folders and the whole-system backup marked alpha" width="520">
@@ -53,7 +53,8 @@ Deutsch: [README.de.md](README.de.md)
 
 `TimeBackupBox-Setup.exe` installs for all users into `C:\Program Files\TimeBackupBox` and asks once for administrator
 rights (for the system backup service). `TimeBackupBox.exe` also runs portable, then without system backup.
-No release has been published yet – build it yourself, see below.
+Download: [latest release](https://github.com/MatzeRunner8/TimeBackupBox/releases/latest). The files are not signed, so Windows
+SmartScreen warns on first start (“More info” → “Run anyway”).
 
 ## Building
 

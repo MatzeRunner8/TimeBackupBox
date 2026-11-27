@@ -7,7 +7,8 @@ vollständiger Ordnerbaum, unveränderte Dateien sind NTFS-Hardlinks und belegen
 English: [README.md](README.md)
 
 > **Alpha:** Die Systemsicherung (ganzes Laufwerk C:) und das Wiederherstellen mit dem Rettungsstick sind noch in
-> Erprobung. Sicherung und Rückschreiben sind getestet, das Starten eines wiederhergestellten Windows noch nicht.
+> Erprobung. Ein erster kompletter Durchlauf in einer virtuellen Maschine ist bestanden – Sicherung, Rettungsstick,
+> Wiederherstellen auf eine leere Platte, das wiederhergestellte Windows startet –, auf echten PCs noch nicht.
 > Behalte zusätzlich eine bewährte Sicherung deines Systems. Die Sicherung deiner Ordner ist davon nicht betroffen.
 
 <p align="center">
@@ -50,7 +51,8 @@ installer\Setup.cs       Installer (.NET Framework 4, C# 5, übersetzt mit dem i
 ```
 
 ## Installieren
-Noch ist kein Release veröffentlicht – selbst bauen, siehe „Entwickeln“.
+Download: [neuestes Release](https://github.com/MatzeRunner8/TimeBackupBox/releases/latest). Die Dateien sind nicht signiert,
+darum warnt Windows SmartScreen beim ersten Start („Weitere Informationen“ → „Trotzdem ausführen“).
 
 `TimeBackupBox-Setup.exe` installiert seit 1.4 für alle Benutzer nach `C:\Program Files\TimeBackupBox`, ohne
 .NET-Download (die eigenständige Fassung ist eingebettet). Er startet ohne Adminrechte und fragt einmal per UAC nach ihnen,
