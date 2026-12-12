@@ -186,8 +186,10 @@ var big = Path.Combine(root, "gross");
 for (var d = 0; d < 50; d++) { var dir = Path.Combine(big, $"ordner{d}"); Directory.CreateDirectory(dir); for (var f = 0; f < 100; f++) File.WriteAllText(Path.Combine(dir, $"datei{f}.txt"), new string('x', 2000 + f)); }
 var bigDest = Path.Combine(root, "ziel2"); Directory.CreateDirectory(bigDest);
 var sw = Stopwatch.StartNew();
-var b1 = new BackupEngine(new BackupOptions { Destination = bigDest, Sources = [big], MinFreeBytes = 0, Clock = () => clock }).Run();
+var bigProgress = new ProgressRecorder();
+var b1 = new BackupEngine(new BackupOptions { Destination = bigDest, Sources = [big], MinFreeBytes = 0, Clock = () => clock }).Run(progress: bigProgress);
 var t1 = sw.ElapsedMilliseconds; sw.Restart();
+Check(bigProgress.Seen.Any(p => p.FilesCopied is > 0 and < 5000), $"Fortschritt wird auch während des (parallelen) Kopierens gemeldet ({bigProgress.Seen.Count} Meldungen)");
 File.WriteAllText(Path.Combine(big, "ordner3", "datei7.txt"), "geändert");
 var b2 = new BackupEngine(new BackupOptions { Destination = bigDest, Sources = [big], MinFreeBytes = 0, Clock = () => clock.AddHours(1) }).Run();
 var t2 = sw.ElapsedMilliseconds;
@@ -577,6 +579,74 @@ var sysSnap2 = sysStore.List().Last();
 Check(sys2.Success && Inode(InSys(sysSnap2, "Programme", "app-zweitname.exe")) == Inode(InSys(sysSnap, "Programme", "app.exe")), "zweites Backup: Hardlink-Gruppe zeigt weiter auf dieselbe Datei");
 Check(sysStore.State.UsageBytes == sysStore.MeasureUsage(), "Buchführung zählt die Begleitdatei mit");
 
+// 19a. Parallel gesichert = nacheinander gesichert: dieselben Dateien, Größen, Zeiten, Attribute und Hardlinks, dieselben
+// Zähler – auch mit Komprimierung und im zweiten, verlinkenden Lauf.
+var parSrc = Path.Combine(root, "parallel-quelle");
+for (var i = 0; i < 300; i++) Write(Path.Combine(parSrc, $"o{i % 5}", $"u{i % 3}", $"d{i:000}.txt"), new string((char)('a' + i % 26), i * 37 % 20000 + 1));
+File.SetAttributes(Path.Combine(parSrc, "o0", "u0", "d000.txt"), FileAttributes.Hidden | FileAttributes.Archive);
+// Nur der gesicherte Teilbaum: die Ordner darüber („C“, „Users“ …) legt die Engine nur an, ihre Zeit ist die des Laufs.
+string Shape(string snapPath) => string.Join("\n", Directory.EnumerateFileSystemEntries(Restore.InSnapshot(new Snapshot(default, snapPath), parSrc), "*", SearchOption.AllDirectories)
+    .Order(StringComparer.OrdinalIgnoreCase).Select(p =>
+    {
+        var rel = Path.GetRelativePath(snapPath, p);
+        if (Directory.Exists(p)) return $"D {rel} {Directory.GetLastWriteTimeUtc(p):O}";
+        var fi = new FileInfo(p);
+        return $"F {rel} {fi.Length} {fi.LastWriteTimeUtc:O} {fi.Attributes} links={FileOps.LinkCount(p)}";
+    }));
+BackupResult ParRun(string dest, int par, DateTime c) => new BackupEngine(new BackupOptions { Destination = dest, Sources = [parSrc], Machine = "PAR",
+    MinFreeBytes = 0, Clock = () => c, Parallelism = par, Compression = Compression.Strong }).Run();
+var seqDest = Path.Combine(root, "ziel-nacheinander"); var parDest = Path.Combine(root, "ziel-parallel");
+Directory.CreateDirectory(seqDest); Directory.CreateDirectory(parDest);
+var seq1 = ParRun(seqDest, 1, clock); var par1 = ParRun(parDest, 4, clock);
+foreach (var i in new[] { 3, 77, 150, 299 }) File.AppendAllText(Path.Combine(parSrc, $"o{i % 5}", $"u{i % 3}", $"d{i:000}.txt"), "geändert");
+File.Delete(Path.Combine(parSrc, "o1", "u1", "d001.txt"));
+var seq2 = ParRun(seqDest, 1, clock.AddHours(1)); var par2 = ParRun(parDest, 4, clock.AddHours(1));
+string Counts(BackupResult r) => $"{r.Success} {r.Info?.FilesSeen} {r.Info?.FilesCopied} {r.Info?.FilesLinked} {r.Info?.BytesCopied} {r.Info?.BytesStored} {r.ProblemCount}";
+var seqSnaps = new BackupStore(seqDest, "PAR").List(); var parSnaps = new BackupStore(parDest, "PAR").List();
+Check(seq1.Success && par1.Success && Counts(seq1) == Counts(par1), $"parallel, erster Lauf: gleiche Zähler ({Counts(seq1)} / {Counts(par1)})");
+Check(seq2.Success && par2.Success && Counts(seq2) == Counts(par2) && par2.Info!.FilesLinked == 295, $"parallel, zweiter Lauf: gleiche Zähler ({Counts(seq2)} / {Counts(par2)})");
+string FirstDiff(string a, string b)
+{
+    var (la, lb) = (a.Split('\n'), b.Split('\n'));
+    for (var i = 0; i < Math.Max(la.Length, lb.Length); i++)
+        if (i >= la.Length || i >= lb.Length || la[i] != lb[i]) return $"nacheinander „{(i < la.Length ? la[i] : "-")}“ / parallel „{(i < lb.Length ? lb[i] : "-")}“";
+    return "";
+}
+Check(seqSnaps.Count == 2 && parSnaps.Count == 2 && Shape(seqSnaps[0].Path) == Shape(parSnaps[0].Path) && Shape(seqSnaps[1].Path) == Shape(parSnaps[1].Path),
+    "parallel: dieselben Dateien, Größen, Zeiten, Attribute und Hardlinks wie nacheinander: "
+    + (seqSnaps.Count == 2 && parSnaps.Count == 2 ? FirstDiff(Shape(seqSnaps[0].Path), Shape(parSnaps[0].Path)) + " | " + FirstDiff(Shape(seqSnaps[1].Path), Shape(parSnaps[1].Path)) : $"{seqSnaps.Count}/{parSnaps.Count} Backups"));
+Check(new BackupStore(parDest, "PAR").State.UsageBytes == new BackupStore(parDest, "PAR").MeasureUsage(), "parallel: Buchführung stimmt");
+
+// 19b. Systemsicherung parallel: Hardlink-Gruppe mit drei Namen in einem Ordner und einem in einem späteren Ordner;
+// Systemdaten wie nacheinander, jeder Eintrag nach seinem Ordner.
+var parSys = Path.Combine(root, "parallel-system"); Directory.CreateDirectory(parSys);
+var parFrozen = Path.Combine(mirror, parSys[3..]);
+for (var i = 0; i < 40; i++) Write(Path.Combine(parFrozen, "A-erst", $"f{i:00}.dll"), new string('q', i * 101 + 1));
+Write(Path.Combine(parFrozen, "A-erst", "gruppe1.dll"), "eine Datei, vier Namen");
+FileOps.CreateHardLink(Path.Combine(parFrozen, "A-erst", "gruppe2.dll"), Path.Combine(parFrozen, "A-erst", "gruppe1.dll"));
+FileOps.CreateHardLink(Path.Combine(parFrozen, "A-erst", "gruppe3.dll"), Path.Combine(parFrozen, "A-erst", "gruppe1.dll"));
+Directory.CreateDirectory(Path.Combine(parFrozen, "B-dann"));
+FileOps.CreateHardLink(Path.Combine(parFrozen, "B-dann", "gruppe4.dll"), Path.Combine(parFrozen, "A-erst", "gruppe1.dll"));
+BackupOptions ParSys(string dest, int par) => new() { Destination = dest, Sources = [parSys], Machine = "PSYS", MinFreeBytes = 0, Clock = () => clock,
+    Snapshots = fake, SystemMetadata = true, OwnerSid = me, Parallelism = par };
+var psSeqDest = Path.Combine(root, "ziel-sys-nacheinander"); var psParDest = Path.Combine(root, "ziel-sys-parallel");
+Directory.CreateDirectory(psSeqDest); Directory.CreateDirectory(psParDest);
+var psSeq = new BackupEngine(ParSys(psSeqDest, 1)).Run(); var psPar = new BackupEngine(ParSys(psParDest, 4)).Run();
+var psSeqSnap = new BackupStore(psSeqDest, "PSYS").List().Last(); var psParSnap = new BackupStore(psParDest, "PSYS").List().Last();
+string MetaText(Snapshot s)
+{
+    var (es, sec) = MetadataWriter.Read(Path.Combine(s.Path, MetadataWriter.FileName));
+    return string.Join("\n", es.Select(e => $"{e.Kind} {e.Path} {e.Attributes} {(e.SecurityId >= 0 ? Convert.ToHexString(sec[e.SecurityId]) : "-")} {e.ShortName}"));
+}
+var psEntries = MetadataWriter.Read(Path.Combine(psParSnap.Path, MetadataWriter.FileName)).Entries;
+var psIndex = psEntries.Select((e, i) => (e.Path, i)).ToDictionary(x => x.Path, x => x.i, StringComparer.OrdinalIgnoreCase);
+Check(psSeq.Success && psPar.Success && MetaText(psSeqSnap) == MetaText(psParSnap), $"Systemsicherung parallel: Systemdaten wie nacheinander ({psSeq.Error}{psPar.Error})");
+Check(psEntries.All(e => Path.GetDirectoryName(e.Path) is not { Length: > 0 } dir || !psIndex.TryGetValue(dir, out var d) || d < psIndex[e.Path]),
+    "Systemsicherung parallel: jeder Eintrag steht nach seinem Ordner");
+string InPs(params string[] parts) => Restore.InSnapshot(psParSnap, Path.Combine([parSys, .. parts]));
+var groupIds = new[] { InPs("A-erst", "gruppe1.dll"), InPs("A-erst", "gruppe2.dll"), InPs("A-erst", "gruppe3.dll"), InPs("B-dann", "gruppe4.dll") }.Select(Inode).Distinct().Count();
+Check(groupIds == 1 && psPar.Info!.FilesLinked == 3 && psPar.Info.FilesCopied == 41, $"Systemsicherung parallel: vier Namen bleiben eine Datei ({groupIds} IDs, {psPar.Info?.FilesLinked} verlinkt, {psPar.Info?.FilesCopied} kopiert)");
+
 // Umstieg einer bestehenden Ablage auf die Systemsicherung: nur der Ablageordner wird geschützt (kein Durchgang durch alte
 // Backups), ein angefangenes Backup aber bekommt die Rechte durchgereicht, weil dort jetzt Systemdaten hineinkommen.
 var mixDest = Path.Combine(root, "ziel19b"); Directory.CreateDirectory(mixDest);
@@ -678,6 +748,13 @@ Console.WriteLine(failures == 0 ? $"Alle {count} Prüfungen bestanden" : $"{fail
 return failures == 0 ? 0 : 1;
 
 sealed class SyncProgress(Action<BackupProgress> a) : IProgress<BackupProgress> { public void Report(BackupProgress v) => a(v); }
+
+/// <summary>Merkt sich jede Fortschrittsmeldung sofort (Progress&lt;T&gt; reichte sie nur verzögert weiter).</summary>
+sealed class ProgressRecorder : IProgress<BackupProgress>
+{
+    public readonly List<BackupProgress> Seen = [];
+    public void Report(BackupProgress value) { lock (Seen) Seen.Add(value); }
+}
 
 /// <summary>Schattenkopie-Attrappe: jedes Volume „friert“ als Spiegelordner ein (Volume-Wurzel → Spiegel\).</summary>
 sealed class FakeSnapshots(string mirror) : ISnapshotProvider

@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -80,6 +82,11 @@ public sealed class BackupOptions
     public bool SystemMetadata { get; init; }
     /// <summary>Bei der Systemsicherung: nur SYSTEM, Administratoren und dieser Benutzer (SID) dürfen die Ablage lesen.</summary>
     public string? OwnerSid { get; init; }
+    /// <summary>So viele Dateien eines Ordners werden gleichzeitig gesichert. 0 = automatisch (die Hälfte der Kerne,
+    /// höchstens 4 – der PC bleibt nebenher bedienbar), 1 = eine nach der anderen.</summary>
+    public int Parallelism { get; init; }
+
+    public static int AutoParallelism => Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
 }
 
 /// <summary>Ein Backup-Lauf: jede Quelle wird mit dem letzten Backup verglichen; Unverändertes (gleiche Größe und
@@ -90,6 +97,8 @@ public sealed class BackupEngine
     private const long LargeFileBytes = 50_000_000;
     /// <summary>Darunter lohnt Komprimieren nicht (ein, zwei Cluster; ganz kleine Dateien liegen ohnehin in der MFT).</summary>
     private const long MinCompressBytes = 8192;
+    /// <summary>Ab dieser Größe wird eine Datei allein kopiert, nicht parallel mit anderen.</summary>
+    private const long SequentialCopyBytes = 32L << 20;
 
     /// <summary>Formate, die schon komprimiert sind: hier würde WOF nur Rechenzeit kosten und „lohnt nicht“ melden.</summary>
     private static readonly HashSet<string> PackedExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -113,13 +122,20 @@ public sealed class BackupEngine
     private BackupResult _result = new();
     private Snapshot? _baseline;
     private bool _resuming;
-    private bool _linksWork = true;
-    private bool _compressWorks;
+    private volatile bool _linksWork = true;
+    private volatile bool _compressWorks;
     private long _bytesTotal;
     private long _bytesStored;   // belegter Platz der in diesem Lauf neu angelegten Dateien (nach Komprimierung)
+    private long _inFlight;      // gerade parallel kopierte Bytes, noch nicht in _bytesStored (für die Platzprüfung)
+    private int _deletions;      // so oft wurde in diesem Lauf ein altes Backup gelöscht, um Platz zu schaffen
     private long _links;   // nicht verfolgte Verknüpfungspunkte (Junctions, Symlinks)
     private long _usage;   // belegter Platz der fertigen Backups ohne diesen Lauf (sinkt, wenn Platz geschaffen wird)
     private string _work = "";
+    // Die Dateien eines Ordners werden parallel gesichert. _sync schützt Zähler, Übersprungenes und Fortschritt;
+    // _spaceSync das Schaffen von Platz (Löschen alter Backups). Reihenfolge, falls beide: erst _spaceSync, dann _sync.
+    private readonly object _sync = new();
+    private readonly object _spaceSync = new();
+    private int _parallelism = 1;
     // Systemsicherung
     private readonly Dictionary<string, IVolumeSnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<long, string> _sourceLinks = [];   // Datei-ID der Quelle → schon gesicherter Pfad
@@ -150,6 +166,7 @@ public sealed class BackupEngine
         _report = progress;
         _result = new BackupResult();
         _compressWorks = _o.Compression != Compression.Off;
+        _parallelism = _o.Parallelism > 0 ? _o.Parallelism : BackupOptions.AutoParallelism;
         var started = _o.Clock();
         IDisposable? storeLock = null;
         try
@@ -452,8 +469,44 @@ public sealed class BackupEngine
     private FileOps.ItemMetadata? Inspect(string read, bool withReparse)
     {
         var m = FileOps.Inspect(read, _sacl, withReparse);
-        if (m?.Security == null) _metaErrors++;
+        if (m?.Security == null) Interlocked.Increment(ref _metaErrors);
         return m;
+    }
+
+    /// <summary>Eine Datei eines Ordners, wie die Auflistung sie liefert.</summary>
+    private sealed record FileWork(FileInfo File, string Orig, string Target, FileInfo? Prev, FileInfo? Existing, bool OnlineOnly, string? ShortName);
+
+    /// <summary>Führt die Arbeit für die Einträge aus, mit bis zu _parallelism Threads; jede Ausnahme (etwa „kein Platz“
+    /// oder Abbruch) beendet den Lauf wie bisher eine Ausnahme im einzelnen Durchgang.</summary>
+    private void ForEach(IReadOnlyList<int> items, Action<int> body)
+    {
+        if (items.Count == 0) return;
+        if (_parallelism <= 1 || items.Count == 1)
+        {
+            foreach (var i in items)
+            {
+                _ct.ThrowIfCancellationRequested();
+                body(i);
+            }
+            return;
+        }
+        try
+        {
+            // Ohne Puffern: jeder Thread holt sich die nächste Datei erst, wenn er frei ist (große und kleine gemischt).
+            Parallel.ForEach(Partitioner.Create(items, EnumerablePartitionerOptions.NoBuffering),
+                new ParallelOptions { MaxDegreeOfParallelism = _parallelism, CancellationToken = _ct }, i =>
+                {
+                    _ct.ThrowIfCancellationRequested();
+                    body(i);
+                });
+        }
+        catch (AggregateException ae)
+        {
+            var inner = ae.Flatten().InnerExceptions;
+            var first = inner.FirstOrDefault(e => e is OperationCanceledException) ?? inner.FirstOrDefault(e => e is OutOfSpaceException) ?? inner[0];
+            ExceptionDispatchInfo.Capture(first).Throw();
+            throw; // INFALLIBLE: Throw() oben kehrt nie zurück
+        }
     }
 
     /// <param name="read">wo gelesen wird (in der Schattenkopie)</param>
@@ -489,6 +542,8 @@ public sealed class BackupEngine
 
         var shorts = _meta != null ? ShortNames(read) : null; // kurze 8.3-Namen, eine Abfrage je Ordner
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new List<FileWork>();
+        var dirs = new List<(DirectoryInfo Dir, string Orig, string Target, string? ShortName)>();
         foreach (var e in entries)
         {
             _ct.ThrowIfCancellationRequested();
@@ -519,19 +574,25 @@ public sealed class BackupEngine
                 }
             }
             seen.Add(e.Name);
-            if (e is DirectoryInfo d)
-            {
-                var p = prev != null ? Path.Combine(prev, d.Name) : null;
-                CopyDirectory(d.FullName, origPath, target, p != null && Directory.Exists(p) ? p : null, sn);
-            }
+            if (e is DirectoryInfo d) dirs.Add((d, origPath, target, sn));
             else if (e is FileInfo f)
             {
                 FileInfo? before = null;
                 prevFiles?.TryGetValue(f.Name, out before);
                 FileSystemInfo? ex = null;
                 existing?.TryGetValue(f.Name, out ex);
-                BackUpFile(f, origPath, target, before, ex as FileInfo, (attr & ExclusionRules.OnlineOnlyAttributes) != 0, sn);
+                files.Add(new FileWork(f, origPath, target, before, ex as FileInfo, (attr & ExclusionRules.OnlineOnlyAttributes) != 0, sn));
             }
+        }
+
+        // Erst die Dateien dieses Ordners, parallel (Kopieren, Verlinken und Komprimieren werden mit mehreren Threads
+        // mehrfach schneller), dann die Unterordner der Reihe nach. So ist ein Ordner fertig, bevor seine Zeiten gesetzt
+        // werden, und die Systemdaten stehen wie bisher vor dem Inhalt ihres Ordners.
+        BackUpFiles(files);
+        foreach (var (dir, dirOrig, dirTarget, dirShort) in dirs)
+        {
+            var p = prev != null ? Path.Combine(prev, dir.Name) : null;
+            CopyDirectory(dir.FullName, dirOrig, dirTarget, p != null && Directory.Exists(p) ? p : null, dirShort);
         }
 
         // Beim Fortsetzen: was seit dem Abbruch an der Quelle verschwunden ist, auch im Backup entfernen.
@@ -596,41 +657,151 @@ public sealed class BackupEngine
 
     /// <summary>Sichert eine Datei; in der Systemsicherung zusätzlich ihre Systemdaten und Hardlink-Gruppen: mehrere Namen
     /// derselben Datei (in Windows häufig, etwa System32 ↔ WinSxS) werden auch im Backup wieder Namen derselben Datei.</summary>
-    private void BackUpFile(FileInfo f, string orig, string target, FileInfo? prev, FileInfo? existing, bool onlineOnly, string? shortName = null)
+    private void BackUpFile(FileInfo f, string orig, string target, FileInfo? prev, FileInfo? existing, bool onlineOnly, string? shortName = null) =>
+        BackUpFiles([new FileWork(f, orig, target, prev, existing, onlineOnly, shortName)]);
+
+    /// <summary>Sichert die Dateien eines Ordners. Übernehmen und Verlinken gehen der Reihe nach (Hardlinks, die mehrere
+    /// Threads zugleich in einem Ordner anlegen, behindern sich im Dateisystem so sehr, dass es zehnmal langsamer wird);
+    /// nur das Kopieren samt Komprimieren läuft parallel. Alles, was von der Reihenfolge abhängt, bleibt in der Reihenfolge
+    /// der Auflistung: welcher Name einer Hardlink-Gruppe die Daten bringt und die Einträge der Systemdaten.</summary>
+    private void BackUpFiles(List<FileWork> files)
     {
-        if (_meta == null)
+        if (files.Count == 0) return;
+        var n = files.Count;
+        var done = new bool[n];
+        var sizes = new long[n];
+        var times = new DateTime[n];
+        // Namen, die sich nur in der Schreibung unterscheiden („a.txt“ und „A.txt“, etwa in Ordnern aus WSL), landen im Backup
+        // auf derselben Datei: solche Ordner ganz der Reihe nach, wie früher – zuletzt gewinnt der letzte Name.
+        var oneByOne = files.Select(f => f.Target).Distinct(StringComparer.OrdinalIgnoreCase).Count() < n;
+        // Kopiert alle Dateien, die der erste Schritt dafür vorgemerkt hat: kleine parallel (dort kostet die Verwaltung je
+        // Datei die Zeit), große einzeln danach – mehrere große zugleich ließen auf einer USB-Festplatte den Lesekopf springen.
+        void CopyMarked(IEnumerable<int> indexes, Outcome[] outcome)
         {
-            BackUpData(f, orig, target, prev, existing, onlineOnly);
-            return;
-        }
-        var m = Inspect(f.FullName, withReparse: false);
-        if (m is { Links: > 1 } && _sourceLinks.TryGetValue(m.FileId, out var first))
-        {
-            if (existing != null && !Unlink(existing.FullName)) { Skip(orig, NotReplaceableText(), SkipKind.Error); return; }
-            if (FileOps.CreateHardLink(target, first))
+            var list = indexes.ToList();
+            foreach (var i in list) done[i] = outcome[i] == Outcome.Done;
+            var copies = list.Where(i => outcome[i] == Outcome.Copy).ToList();
+            ForEach(copies.Where(i => sizes[i] < SequentialCopyBytes).ToList(),
+                i => done[i] = Copy(files[i].File, files[i].Orig, files[i].Target, sizes[i], times[i]));
+            foreach (var i in copies.Where(i => sizes[i] >= SequentialCopyBytes))
             {
-                _p.FilesSeen++;
-                _p.FilesLinked++;
-                _meta.Add(new MetaEntry(Rel(target), MetaKind.File, f.Attributes, _meta.SecurityId(m.Security), null, shortName));
-                return;
+                _ct.ThrowIfCancellationRequested();
+                done[i] = Copy(files[i].File, files[i].Orig, files[i].Target, sizes[i], times[i]);
             }
         }
-        if (!BackUpData(f, orig, target, prev, existing, onlineOnly)) return;
-        if (m is { Links: > 1 }) _sourceLinks.TryAdd(m.FileId, target);
-        _meta.Add(new MetaEntry(Rel(target), MetaKind.File, f.Attributes, _meta.SecurityId(m?.Security), null, shortName));
+        var outcomes = new Outcome[n];
+        if (_meta == null)
+        {
+            for (var i = 0; i < n; i++)
+            {
+                _ct.ThrowIfCancellationRequested();
+                outcomes[i] = Prepare(files[i].File, files[i].Orig, files[i].Target, files[i].Prev, files[i].Existing, files[i].OnlineOnly, out sizes[i], out times[i]);
+                if (oneByOne) CopyMarked([i], outcomes);
+            }
+            if (!oneByOne) CopyMarked(Enumerable.Range(0, n), outcomes);
+            return;
+        }
+
+        // Systemsicherung. 1. Systemdaten aller Dateien lesen (parallel, nur lesend).
+        var meta = new FileOps.ItemMetadata?[n];
+        ForEach(Enumerable.Range(0, n).ToList(), i => meta[i] = Inspect(files[i].File.FullName, withReparse: false));
+        // 2. Hardlink-Gruppen der Quelle, in der Reihenfolge der Auflistung wie bisher: ein Name, dessen Datei schon in einem
+        // früheren Ordner gesichert wurde, wird dorthin verlinkt; von mehreren Namen in diesem Ordner bringt der erste die
+        // Daten, die weiteren warten auf ihn.
+        var linkTo = new string?[n];
+        var leaderOf = new int[n];
+        var leaders = new Dictionary<long, int>();
+        for (var i = 0; i < n; i++)
+        {
+            leaderOf[i] = -1;
+            if (meta[i] is not { Links: > 1 } m) continue;
+            if (_sourceLinks.TryGetValue(m.FileId, out var first)) linkTo[i] = first;
+            else if (leaders.TryGetValue(m.FileId, out var leader)) leaderOf[i] = leader;
+            else leaders[m.FileId] = i;
+        }
+        // 3. Verlinken und Übernehmen der Reihe nach, Kopieren parallel; danach die weiteren Namen der Gruppen.
+        var firsts = Enumerable.Range(0, n).Where(i => leaderOf[i] < 0).ToList();
+        foreach (var i in firsts)
+        {
+            _ct.ThrowIfCancellationRequested();
+            outcomes[i] = PrepareOne(files[i], linkTo[i], out sizes[i], out times[i]);
+            if (oneByOne) CopyMarked([i], outcomes);
+        }
+        if (!oneByOne) CopyMarked(firsts, outcomes);
+        var groupTarget = new Dictionary<long, string>();
+        foreach (var (id, leader) in leaders)
+            if (done[leader]) groupTarget[id] = files[leader].Target;
+        for (var i = 0; i < files.Count; i++)
+        {
+            if (leaderOf[i] < 0) continue;
+            var id = meta[i]!.FileId;
+            done[i] = BackUpOne(files[i], groupTarget.GetValueOrDefault(id));
+            if (done[i]) groupTarget.TryAdd(id, files[i].Target); // erster gelungener Name, falls der erste scheiterte
+        }
+        // 4. Buchführung in der Reihenfolge der Auflistung.
+        for (var i = 0; i < files.Count; i++)
+        {
+            if (!done[i]) continue;
+            var w = files[i];
+            if (meta[i] is { Links: > 1 } m) _sourceLinks.TryAdd(m.FileId, w.Target);
+            _meta.Add(new MetaEntry(Rel(w.Target), MetaKind.File, w.File.Attributes, _meta.SecurityId(meta[i]?.Security), null, w.ShortName));
+        }
     }
 
-    /// <summary>Bringt die Daten einer Datei ins Backup (übernehmen, verlinken oder kopieren). true, wenn sie danach dort liegt.</summary>
-    private bool BackUpData(FileInfo f, string orig, string target, FileInfo? prev, FileInfo? existing, bool onlineOnly)
+    /// <summary>Eine Datei der Systemsicherung, ganz (der Reihe nach): als weiterer Name einer schon gesicherten Datei
+    /// verlinken, sonst ihre Daten sichern. true, wenn sie danach im Backup liegt.</summary>
+    private bool BackUpOne(FileWork w, string? linkTo) =>
+        PrepareOne(w, linkTo, out var size, out var mtime) switch
+        {
+            Outcome.Done => true,
+            Outcome.Failed => false,
+            _ => Copy(w.File, w.Orig, w.Target, size, mtime),
+        };
+
+    /// <summary>Erster Teil für eine Datei der Systemsicherung: als weiterer Name einer schon gesicherten Datei verlinken,
+    /// sonst wie <see cref="Prepare"/>.</summary>
+    private Outcome PrepareOne(FileWork w, string? linkTo, out long size, out DateTime mtime)
     {
-        long size;
-        DateTime mtime;
+        var existing = w.Existing;
+        if (linkTo != null)
+        {
+            size = 0;
+            mtime = default;
+            if (existing != null)
+            {
+                if (!Unlink(existing.FullName)) { Skip(w.Orig, NotReplaceableText(), SkipKind.Error); return Outcome.Failed; }
+                existing = null; // ist weg: unten nicht mehr als „schon gesichert“ übernehmen
+            }
+            if (FileOps.CreateHardLink(w.Target, linkTo))
+            {
+                lock (_sync)
+                {
+                    _p.FilesSeen++;
+                    _p.FilesLinked++;
+                }
+                return Outcome.Done;
+            }
+        }
+        return Prepare(w.File, w.Orig, w.Target, w.Prev, existing, w.OnlineOnly, out size, out mtime);
+    }
+
+    private enum Outcome { Done, Failed, Copy }
+
+    /// <summary>Erster, schneller Teil für eine Datei: aus dem abgebrochenen Lauf übernehmen oder aus dem letzten Backup
+    /// verlinken (Done), überspringen (Failed) oder vormerken, dass sie kopiert werden muss (Copy, mit Größe und Zeit).</summary>
+    private Outcome Prepare(FileInfo f, string orig, string target, FileInfo? prev, FileInfo? existing, bool onlineOnly, out long size, out DateTime mtime)
+    {
+        size = 0;
+        mtime = default;
         try { size = f.Length; mtime = f.LastWriteTimeUtc; }
-        catch (Exception ex) { Skip(orig, ex.Message, Classify(ex)); return false; }
-        _p.FilesSeen++;
-        _p.CurrentPath = orig;
-        _bytesTotal += size;
-        Report();
+        catch (Exception ex) { Skip(orig, ex.Message, Classify(ex)); return Outcome.Failed; }
+        lock (_sync)
+        {
+            _p.FilesSeen++;
+            _p.CurrentPath = orig;
+            _bytesTotal += size;
+            Report();
+        }
 
         // Fortsetzen: schon im abgebrochenen Lauf gesichert? Mit nur einem Link wurde die Datei damals kopiert und
         // belegt Platz, der noch in keiner Buchführung steckt.
@@ -643,14 +814,18 @@ public sealed class BackupEngine
                     // Gehört nur diesem Backup: darf (nach-)komprimiert werden, etwa wenn der abgebrochene Lauf
                     // von einer älteren Version oder ohne Komprimierung stammt.
                     TryCompress(existing.FullName, size);
-                    _p.FilesCopied++;
-                    _p.BytesCopied += size;
-                    _bytesStored += FileOps.StoredSize(existing.FullName);
+                    var stored = FileOps.StoredSize(existing.FullName);
+                    lock (_sync)
+                    {
+                        _p.FilesCopied++;
+                        _p.BytesCopied += size;
+                        _bytesStored += stored;
+                    }
                 }
-                else _p.FilesLinked++;
-                return true;
+                else lock (_sync) _p.FilesLinked++;
+                return Outcome.Done;
             }
-            if (!Unlink(existing.FullName)) { Skip(orig, NotReplaceableText(), SkipKind.Error); return false; }
+            if (!Unlink(existing.FullName)) { Skip(orig, NotReplaceableText(), SkipKind.Error); return Outcome.Failed; }
         }
 
         // prev stammt aus der Ordnerauflistung des letzten Backups: Größe und Zeit sind ohne weiteren Plattenzugriff bekannt.
@@ -661,11 +836,13 @@ public sealed class BackupEngine
                 // Backups älterer Versionen nachträglich schützen (das Attribut gilt für alle Links der Datei).
                 if ((prev.Attributes & FileAttributes.ReadOnly) == 0)
                     try { File.SetAttributes(target, (prev.Attributes & ExclusionRules.KeptAttributes) | FileAttributes.ReadOnly); } catch { }
-                _p.FilesLinked++;
-                return true;
+                lock (_sync) _p.FilesLinked++;
+                return Outcome.Done;
             }
             // Mögliche Gründe: Ziel ist kein NTFS (exFAT/FAT32), Server ohne Hardlinks, 1023-Link-Grenze erreicht.
-            if (_p.FilesLinked == 0 && _p.FilesCopied == 0 && !TestLink(target))
+            bool nothingYet;
+            lock (_sync) nothingYet = _p.FilesLinked == 0 && _p.FilesCopied == 0;
+            if (nothingYet && !TestLink(target))
             {
                 _linksWork = false;
                 Log.Write(NoLinksText());
@@ -674,9 +851,9 @@ public sealed class BackupEngine
         if (onlineOnly)
         {
             Skip(orig, Loc.T("nur online verfügbar – nicht heruntergeladen", "available online only – not downloaded"), SkipKind.OnlineOnly);
-            return false;
+            return Outcome.Failed;
         }
-        return Copy(f, orig, target, size, mtime);
+        return Outcome.Copy;
     }
 
     private bool TestLink(string target)
@@ -697,9 +874,29 @@ public sealed class BackupEngine
     {
         // Nie in eine vorhandene Datei schreiben: sie kann ein Hardlink auf ältere Backups sein, die sonst mitverändert würden.
         if (File.Exists(target) && !Unlink(target)) { Skip(orig, NotReplaceableText(), SkipKind.Error); return false; }
-        for (var attempt = 0; ; attempt++)
+        lock (_sync)
+        {
+            _p.CurrentPath = orig;
+            Report();
+        }
+        var ownDeletes = 0;
+        while (true)
         {
             EnsureSpace(size);
+            var deletionsSeen = Volatile.Read(ref _deletions);
+            var reserved = true;
+            // Die Vormerkung freigeben, sobald die Datei fertig (oder gescheitert und ihr Rest gelöscht) ist – vor allem,
+            // bevor dieser Thread selbst auf _spaceSync wartet, wo ein anderer vielleicht wartet, dass Vorgemerktes frei wird.
+            void Release()
+            {
+                if (!reserved) return;
+                reserved = false;
+                lock (_sync)
+                {
+                    _inFlight -= size;
+                    Monitor.PulseAll(_sync);
+                }
+            }
             try
             {
                 CopyData(f.FullName, target);
@@ -710,23 +907,44 @@ public sealed class BackupEngine
                 // Schreibgeschützt ablegen: wer eine Datei im Backup öffnet und speichert, würde sonst alle Backups verändern,
                 // die sie per Hardlink teilen.
                 File.SetAttributes(target, (f.Attributes & ExclusionRules.KeptAttributes) | FileAttributes.ReadOnly);
-                _p.FilesCopied++;
-                _p.BytesCopied += copied;
-                _bytesStored += FileOps.StoredSize(target);
-                NoteLarge(orig, copied);
+                var stored = FileOps.StoredSize(target);
+                lock (_sync)
+                {
+                    _p.FilesCopied++;
+                    _p.BytesCopied += copied;
+                    _bytesStored += stored;
+                    NoteLarge(orig, copied);
+                    Report();
+                }
+                Release();
                 return true;
             }
-            catch (IOException ex) when (IsDiskFull(ex) && attempt == 0)
+            catch (IOException ex) when (IsDiskFull(ex) && ownDeletes == 0)
             {
                 TryDelete(target);
-                if (!DeleteOldest()) throw new OutOfSpaceException(OutOfSpaceText());
+                Release();
+                // Platte voll: das älteste Backup löschen und noch einmal versuchen – aber nur, wenn nicht ein anderer Thread
+                // inzwischen schon Platz geschaffen hat (sonst löschten vier gleichzeitig volle Kopien vier Backups).
+                lock (_spaceSync)
+                {
+                    if (_deletions == deletionsSeen)
+                    {
+                        if (!DeleteOldest()) throw new OutOfSpaceException(OutOfSpaceText());
+                        ownDeletes++;
+                    }
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 TryDelete(target);
+                Release();
                 if (IsDiskFull(ex)) throw new OutOfSpaceException(OutOfSpaceText());
                 Skip(orig, ex.Message, Classify(ex));
                 return false;
+            }
+            finally
+            {
+                Release();
             }
         }
     }
@@ -835,16 +1053,59 @@ public sealed class BackupEngine
     private static string OutOfSpaceText() => Loc.T("Auf dem Backup-Volume ist nicht genug Platz, auch nachdem alle älteren Backups gelöscht wurden.",
         "There is not enough space on the backup disk, even after deleting all older backups.");
 
+    /// <summary>Schafft Platz für eine Datei und merkt ihre Größe als „unterwegs“ vor (Copy gibt sie wieder frei): was
+    /// andere Threads gerade kopieren, zählt schon mit, damit sie zusammen Limit und Mindest-Freiplatz einhalten. Reicht
+    /// es nur deshalb nicht, wird gewartet, bis sie fertig sind (komprimiert belegen sie oft weniger); erst dann wird wie
+    /// beim Sichern nacheinander entschieden – bei knappem Platz geht es also einfach der Reihe nach.</summary>
     private void EnsureSpace(long size)
     {
-        while (true)
+        lock (_spaceSync)
         {
-            var free = FileOps.FreeSpace(_o.Destination);
-            var overLimit = _o.LimitBytes > 0 && _usage + _bytesStored + size > _o.LimitBytes; // size: unkomprimiert, also die Obergrenze
-            var tooFull = free >= 0 && free - size < _o.MinFreeBytes;
-            if (!overLimit && !tooFull) return;
-            if (!DeleteOldest()) throw new OutOfSpaceException(OutOfSpaceText());
+            while (true)
+            {
+                _ct.ThrowIfCancellationRequested();
+                long stored, inFlight;
+                lock (_sync) { stored = _bytesStored; inFlight = _inFlight; }
+                var free = FreeSpace(stored, inFlight, size);
+                var overLimit = _o.LimitBytes > 0 && _usage + stored + inFlight + size > _o.LimitBytes; // size: unkomprimiert, also die Obergrenze
+                var tooFull = free >= 0 && free - inFlight - size < _o.MinFreeBytes;
+                if (!overLimit && !tooFull)
+                {
+                    lock (_sync) _inFlight += size;
+                    return;
+                }
+                if (inFlight > 0)
+                {
+                    lock (_sync)
+                        if (_inFlight > 0) Monitor.Wait(_sync, 500);
+                    continue;
+                }
+                if (!DeleteOldest()) throw new OutOfSpaceException(OutOfSpaceText());
+            }
         }
+    }
+
+    // Zuletzt abgefragter freier Platz (nur unter _spaceSync): die Abfrage kostet auf einem Netzlaufwerk eine Rundreise im
+    // Netz, und unter der Sperre bremste sie die parallelen Kopien aus.
+    private long _freeSeen, _freeSeenStored, _freeSeenAt;
+    private bool _freeSeenValid;
+
+    /// <summary>Freier Platz auf dem Ziel. Solange mit Abstand genug frei ist, genügt der Stand von vor höchstens zwei
+    /// Sekunden, abzüglich dessen, was seitdem gespeichert wurde; wird es knapp, wird jedes Mal frisch gefragt.</summary>
+    private long FreeSpace(long stored, long inFlight, long size)
+    {
+        var now = Environment.TickCount64;
+        if (_freeSeenValid && now - _freeSeenAt < 2000)
+        {
+            if (_freeSeen < 0) return _freeSeen; // Ziel meldet keinen freien Platz
+            var estimate = _freeSeen - Math.Max(0, stored - _freeSeenStored);
+            if (estimate - inFlight - size >= _o.MinFreeBytes + (1L << 30)) return estimate;
+        }
+        _freeSeen = FileOps.FreeSpace(_o.Destination);
+        _freeSeenStored = stored;
+        _freeSeenAt = now;
+        _freeSeenValid = true;
+        return _freeSeen;
     }
 
     /// <summary>Platz-Ausdünnung: ältestes Backup löschen, nie aber die Basis des laufenden Backups.</summary>
@@ -855,6 +1116,8 @@ public sealed class BackupEngine
         Phase(Loc.T("Ältestes Backup wird gelöscht, um Platz zu schaffen …", "Deleting oldest backup to make room…"));
         _store.Delete(victim);
         _usage = _store.State.UsageBytes;
+        _freeSeenValid = false; // freier Platz hat sich geändert
+        Interlocked.Increment(ref _deletions);
         _result.Thinned.Add(victim.Date);
         Phase(Loc.T("Backup läuft", "Backing up"));
         return true;
@@ -899,8 +1162,10 @@ public sealed class BackupEngine
     private void TryCompress(string path, long size)
     {
         if (!_compressWorks || size < MinCompressBytes || PackedExtensions.Contains(Path.GetExtension(path))) return;
-        if (FileOps.Compress(path, _o.Compression.WofAlgorithm()) == CompressOutcome.Unsupported)
+        if (FileOps.Compress(path, _o.Compression.WofAlgorithm()) != CompressOutcome.Unsupported) return;
+        lock (_sync)
         {
+            if (!_compressWorks) return; // ein anderer Thread hat es schon gemerkt
             _compressWorks = false;
             Log.Write(Loc.T("Das Backup-Volume unterstützt keine Komprimierung (nur NTFS) – Dateien werden unkomprimiert gesichert.",
                             "The backup disk does not support compression (NTFS only) – files are backed up uncompressed."));
@@ -916,33 +1181,42 @@ public sealed class BackupEngine
 
     private void Skip(string path, string reason, SkipKind kind)
     {
-        switch (kind)
+        lock (_sync)
         {
-            case SkipKind.OnlineOnly: _p.OnlineOnly++; break;
-            case SkipKind.Link or SkipKind.Vanished: break;
-            default:
-                _p.Skipped++;
-                if (kind == SkipKind.InUse) _p.SkippedInUse++;
-                break;
+            switch (kind)
+            {
+                case SkipKind.OnlineOnly: _p.OnlineOnly++; break;
+                case SkipKind.Link or SkipKind.Vanished: break;
+                default:
+                    _p.Skipped++;
+                    if (kind == SkipKind.InUse) _p.SkippedInUse++;
+                    break;
+            }
+            if (BackupResult.IsProblem(kind))
+            {
+                _result.ProblemCount++;
+                if (_result.Problems.Count < 500) _result.Problems.Add(path);
+            }
+            if (_skipped.Count < 500 || (BackupResult.IsProblem(kind) && _skipped.Count < 1000)) _skipped.Add((kind, $"{path} – {reason}"));
         }
-        if (BackupResult.IsProblem(kind))
-        {
-            _result.ProblemCount++;
-            if (_result.Problems.Count < 500) _result.Problems.Add(path);
-        }
-        if (_skipped.Count < 500 || (BackupResult.IsProblem(kind) && _skipped.Count < 1000)) _skipped.Add((kind, $"{path} – {reason}"));
     }
 
     private void Phase(string text)
     {
-        _p.Phase = text;
-        Report(true);
+        lock (_sync)
+        {
+            _p.Phase = text;
+            Report(true);
+        }
     }
 
     private void Report(bool force = false)
     {
-        if (_report == null || (!force && _tick.ElapsedMilliseconds < 150)) return;
-        _tick.Restart();
-        _report.Report(_p.Clone());
+        lock (_sync)
+        {
+            if (_report == null || (!force && _tick.ElapsedMilliseconds < 150)) return;
+            _tick.Restart();
+            _report.Report(_p.Clone());
+        }
     }
 }
