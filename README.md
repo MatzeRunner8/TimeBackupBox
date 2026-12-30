@@ -47,8 +47,9 @@ Deutsch: [README.de.md](README.de.md)
   changes take space. Size and time come from the file itself, not from the folder listing, which NTFS updates for open
   files (databases, Outlook, virtual disks) only when they are closed. Windows changes registry files without changing
   their size or time, so hives (recognized by their `.LOG1`/`.LOG2`, loaded or not), their logs and the transaction logs
-  (`.blf`, `.regtrans-ms`) are always compared by content. On exFAT/FAT32 every backup is a full copy. The option "Compare contents thoroughly" reads both
-  versions and also finds changes that size and time do not reveal (takes longer).
+  (`.blf`, `.regtrans-ms`) are always compared by content. On exFAT/FAT32 every backup is a full copy. The option
+  "Compare contents thoroughly" reads both versions and also finds changes that size and time do not reveal (takes
+  longer).
 - Whatever cannot be read right now – open or locked files, folders without access, a source that is not connected – goes
   into the new backup in its last backed-up version, marked as an older version with its date; the gap is still reported.
   So the last usable copy does not disappear when older backups are thinned out.
