@@ -8,8 +8,9 @@ namespace TimeBackupBox.Rescue;
 
 /// <summary>TimeBackupBox-Rescue.exe
 ///   (ohne Argumente)        im Rettungssystem: Menü und Assistent für die Wiederherstellung
-///   --make-stick N [--expect-size B]  auf dem laufenden Windows (mit Adminrechten): Datenträger N zum Rettungsstick
-///                           machen (nur, wenn er noch B Byte groß ist – so wie die App ihn angezeigt hat)
+///   --make-stick N [--expect-id K] [--expect-size B]  auf dem laufenden Windows (mit Adminrechten): Datenträger N zum
+///                           Rettungsstick machen (nur, wenn er noch die Erkennung K hat und B Byte groß ist – so wie die App
+///                           ihn angezeigt hat)
 ///   --list                  nur anzeigen: gefundene Systemsicherungen und Datenträger
 ///   --test                  Assistent auch außerhalb des Rettungssystems (für Tests; bcdboot ändert dann keine
 ///                           Firmware-Einträge, und es wird nicht neu gestartet)
@@ -31,9 +32,9 @@ internal static partial class Program
         try
         {
             if (Value(args, "--make-stick") is { } disk)
-                // --allow-fixed-disk: nur für den Test in einer VM (deren Platten gelten nie als USB-Stick), nur mit --expect-size.
+                // --allow-fixed-disk: nur für den Test in einer VM (deren Platten gelten nie als USB-Stick), nur mit --expect-id/-size.
                 return StickMaker.Run(int.Parse(disk), long.TryParse(Value(args, "--expect-size"), out var size) ? size : 0, wait: !args.Contains("--no-wait"),
-                                      anyBus: args.Contains("--allow-fixed-disk"));
+                                      anyBus: args.Contains("--allow-fixed-disk"), expectedId: Value(args, "--expect-id"));
             if (args.Contains("--list")) { Wizard.List(); return 0; }
             if (Value(args, "--probe-hive") is { } hive) { FileOps.EnablePrivileges(); return Wizard.ProbeHive(hive); }
             var test = args.Contains("--test");

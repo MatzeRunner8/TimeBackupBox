@@ -17,6 +17,9 @@ internal sealed class BackupService
     private Task? _deleting;
     private bool _systemRunning;
     private DateTime _systemStarted;
+    private string _systemRunId = "";
+    /// <summary>Der Benutzer hat „Stoppen“ gewählt (nicht etwa das Beenden der App).</summary>
+    private bool _stopRequested;
     private bool _systemAutomatic;
 
     public BackupService()
@@ -93,9 +96,32 @@ internal sealed class BackupService
         catch { label = path; }
         Settings.DestinationLabel = label;
         Settings.LastError = null;
+        Settings.LastErrorIsSpace = false;
+        Settings.SkipUntil = null;
+        Settings.SkipAfterStop = false;
+        // Letzter Erfolg und nächster Termin gelten je Ziel: auf einem neuen, leeren Ziel ist das erste Backup gleich fällig.
+        Settings.LastSuccess = LatestIn(path, SystemMode);
         Save();
         Log.Write(Loc.T("Backup-Volume: ", "Backup disk: ") + $"{path} ({Settings.DestinationVolume ?? Loc.T("Netzwerk", "network")})");
     }
+
+    /// <summary>Datum des neuesten Backups dieses PCs im Ziel, das zur Sicherungsart passt (null, wenn es keins gibt oder
+    /// das Ziel fehlt): Ein Ordner-Backup von gestern macht die erste Systemsicherung nicht erst in einer Woche fällig.
+    /// Höchstens „jetzt“ – nach einer zurückgestellten Uhr läge es sonst in der Zukunft, und kein Backup würde fällig.</summary>
+    private static DateTime? LatestIn(string destination, bool system)
+    {
+        try
+        {
+            if (!Directory.Exists(Path.Combine(destination, BackupStore.DbName))) return null;
+            var kind = system ? "system" : "folders";
+            var latest = Enumerable.Reverse(new BackupStore(destination).List()).FirstOrDefault(s => KindOf(s) == kind)?.Date;
+            return latest > DateTime.Now ? DateTime.Now : latest;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Sicherungsart eines Backups; ältere ohne Kennzeichen erkennt man an den Systemdaten.</summary>
+    private static string KindOf(Snapshot s) => s.Info?.Kind is { Length: > 0 } k ? k : SystemRestore.IsSystemBackup(s.Path) ? "system" : "folders";
 
     public void RemoveDestination()
     {
@@ -127,6 +153,9 @@ internal sealed class BackupService
                 system.SystemBackup = true;
                 system.OwnerSid = WindowsIdentity.GetCurrent().User?.Value;
                 system.Sources = sources;
+                system.LastSuccess = ResolveDestination() is { } systemDest ? LatestIn(systemDest, system: true) : null;
+                system.SkipUntil = null;
+                system.SkipAfterStop = false;
                 system.Save();
                 Settings = system;
                 Log.Write(Loc.T("Systemsicherung eingeschaltet: ", "System backup turned on: ") + string.Join(", ", system.Sources));
@@ -138,6 +167,9 @@ internal sealed class BackupService
                 var user = Copy(Settings, Settings.FilePath);
                 user.SystemBackup = false;
                 user.Sources = Settings.Load().Sources; // die früheren Benutzerordner
+                user.LastSuccess = ResolveDestination() is { } userDest ? LatestIn(userDest, system: false) : null;
+                user.SkipUntil = null;
+                user.SkipAfterStop = false;
                 user.Save();
                 Settings = user;
                 Log.Write(Loc.T("Systemsicherung ausgeschaltet – wieder nur Benutzerordner.", "System backup turned off – user folders only again."));
@@ -192,6 +224,8 @@ internal sealed class BackupService
     {
         if (Busy || Settings.Destination == null) return;
         Settings.SkipUntil = null;
+        Settings.SkipAfterStop = false;
+        _stopRequested = false;
         Settings.LastAttempt = DateTime.Now;
         if (ResolveDestination() is not { } dest)
         {
@@ -210,13 +244,23 @@ internal sealed class BackupService
             Exclusions = Settings.Exclusions.ToList(),
             LimitBytes = Settings.DiskLimitGB > 0 ? Settings.DiskLimitGB * 1_000_000_000L : 0,
             Compression = Settings.Compression,
+            CompareContent = Settings.CompareContent,
         };
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         var dispatcher = Dispatcher.CurrentDispatcher;
         var progress = new Progress<BackupProgress>(p => { Progress = p; Changed?.Invoke(); });
         Progress = new BackupProgress { Phase = Loc.T("Backup wird vorbereitet …", "Preparing backup…") };
-        _task = Task.Run(() => new BackupEngine(options).Run(ct, progress));
+        _task = Task.Run(() =>
+        {
+            var result = new BackupEngine(options).Run(ct, progress);
+            // Ablagen älterer Versionen tief in Unterordnern nachträglich registrieren, damit die Rettung sie findet und das
+            // Laufwerk nie als Ziel anbietet (bestmöglich; die Auswahl des Ziels hat schon gewarnt, falls es nicht geht).
+            if (result.Success)
+                try { if (!RescueMedia.Findable(dest)) RescueMedia.Register(dest); }
+                catch (Exception ex) { Log.Write(Loc.T("Ablage nicht registriert: ", "Store not registered: ") + ex.Message); }
+            return result;
+        });
         Changed?.Invoke();
         _task.ContinueWith(t => dispatcher.BeginInvoke(() => Finished(((Task<BackupResult>)t).Result, automatic)));
     }
@@ -224,7 +268,22 @@ internal sealed class BackupService
     /// <summary>Systemmodus: Einstellungen speichern (der Dienst liest sie), Dienst starten, Status verfolgen.</summary>
     private void StartSystem(bool automatic)
     {
-        Save();
+        // Der Dienst liest die Einstellungen aus der Datei: ohne gespeicherten Stand liefe er mit alten Zielen oder Ausschlüssen.
+        try { Settings.Save(); }
+        catch (Exception ex)
+        {
+            Log.Write(Loc.T("Einstellungen nicht gespeichert: ", "Settings not saved: ") + ex.Message);
+            Finished(new BackupResult { Error = Loc.T("Die Einstellungen ließen sich nicht speichern – die Systemsicherung wurde nicht gestartet: ", "The settings could not be saved – the system backup was not started: ") + ex.Message }, automatic);
+            return;
+        }
+        _systemRunId = Guid.NewGuid().ToString("N");
+        _systemStarted = DateTime.Now;
+        try { Json.Write(SystemRunner.RequestPath(SystemBackup.DataDir), new RunRequest { RunId = _systemRunId, Requested = _systemStarted }); }
+        catch (Exception ex)
+        {
+            Finished(new BackupResult { Error = Loc.T("Die Systemsicherung ließ sich nicht beauftragen: ", "The system backup could not be requested: ") + ex.Message }, automatic);
+            return;
+        }
         if (!SystemBackup.Start())
         {
             Finished(new BackupResult { Error = Loc.T("Der Systemdienst von TimeBackupBox ließ sich nicht starten. Bitte mit dem Installer neu installieren.",
@@ -233,7 +292,6 @@ internal sealed class BackupService
         }
         _systemRunning = true;
         _systemAutomatic = automatic;
-        _systemStarted = DateTime.Now.AddSeconds(-2);
         Progress = new BackupProgress { Phase = Loc.T("Systemsicherung wird gestartet …", "Starting system backup…") };
         _systemPoll.Start();
         Changed?.Invoke();
@@ -242,20 +300,34 @@ internal sealed class BackupService
     private void PollSystem()
     {
         var status = SystemBackup.ReadStatus();
-        var fresh = status != null && status.Updated >= _systemStarted;
-        if (!fresh)
+        switch (SystemRunner.Judge(status, _systemRunId, _systemStarted, DateTime.Now, EngineAlive))
         {
-            if (DateTime.Now - _systemStarted > TimeSpan.FromMinutes(1))
+            case RunState.Waiting: return;
+            case RunState.NoResponse:
                 EndSystem(new BackupResult { Error = Loc.T("Der Systemdienst antwortet nicht (Protokoll: ", "The system service does not respond (log: ") + SystemBackup.LogPath + ")." }, null);
-            return;
+                return;
+            case RunState.Lost:
+                EndSystem(new BackupResult { Error = Loc.T("Der Systemdienst wurde unerwartet beendet (Protokoll: ", "The system service ended unexpectedly (log: ") + SystemBackup.LogPath + ")." }, status!.RunId);
+                return;
+            case RunState.Running:
+                if (status!.Progress != null) Progress = status.Progress;
+                Changed?.Invoke();
+                return;
+            default:
+                EndSystem(status!.Result?.ToResult() ?? new BackupResult { Error = Loc.T("Kein Ergebnis vom Systemdienst.", "No result from the system service.") }, status.RunId);
+                return;
         }
-        if (status!.Running)
+    }
+
+    /// <summary>Läuft der Dienst-Prozess noch (derselbe Programmname, damit eine wiederverwendete Nummer nicht zählt)?</summary>
+    private static bool EngineAlive(int processId)
+    {
+        try
         {
-            if (status.Progress != null) Progress = status.Progress;
-            Changed?.Invoke();
-            return;
+            using var p = System.Diagnostics.Process.GetProcessById(processId);
+            return p.ProcessName.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), StringComparison.OrdinalIgnoreCase);
         }
-        EndSystem(status.Result?.ToResult() ?? new BackupResult { Error = Loc.T("Kein Ergebnis vom Systemdienst.", "No result from the system service.") }, status.RunId);
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
     }
 
     private void EndSystem(BackupResult result, string? runId)
@@ -272,10 +344,11 @@ internal sealed class BackupService
     {
         var status = SystemBackup.ReadStatus();
         if (status == null) return;
-        if (status.Running && DateTime.Now - status.Updated < TimeSpan.FromMinutes(2))
+        if (status.Running && SystemRunner.Judge(status, status.RunId, status.Updated, DateTime.Now, EngineAlive) == RunState.Running)
         {
             _systemRunning = true;
-            _systemStarted = status.Updated.AddSeconds(-1);
+            _systemRunId = status.RunId;
+            _systemStarted = status.Updated;
             Progress = status.Progress;
             _systemPoll.Start();
         }
@@ -290,7 +363,10 @@ internal sealed class BackupService
     {
         LastResult = r;
         Progress = null;
+        var stopped = _stopRequested;
+        _stopRequested = false;
         if (Settings.ApplyResult(r, DateTime.Now) is { } n) Notify?.Invoke(n.Title, n.Text, n.Error);
+        if (r.Cancelled && stopped) Settings.StoppedByUser(DateTime.Now);
         Save();
     }
 
@@ -299,16 +375,30 @@ internal sealed class BackupService
     public void DeleteBackup(BackupStore store, Snapshot snapshot, Action<string?> done)
     {
         if (Busy) { done(Loc.T("Während ein Backup läuft, kann kein Backup gelöscht werden.", "Backups cannot be deleted while a backup is running.")); return; }
+        var changed = Loc.T("Das Backup-Volume hat sich seit der Anzeige geändert (anderes Laufwerk angeschlossen?). Es wurde nichts gelöscht – bitte die Liste neu laden.",
+                            "The backup disk has changed since it was listed (another drive connected?). Nothing was deleted – please reload the list.");
+        var dest = ResolveDestination();
+        var volume = Settings.DestinationVolume;
+        if (dest == null || !Path.GetFullPath(dest).Equals(Path.GetFullPath(store.Destination), StringComparison.OrdinalIgnoreCase)) { done(changed); return; }
         var dispatcher = Dispatcher.CurrentDispatcher;
         _deleting = Task.Run(() =>
         {
-            using (store.Lock()) store.Delete(snapshot);
+            // Erst zuordnen, dann schreiben: dasselbe Volume wie eingestellt, die Ablage gibt es schon, und unter der Sperre
+            // steht dort noch genau dieser Stand.
+            if (volume != null && FileOps.VolumeOf(store.Destination)?.Volume is { } now && !now.Equals(volume, StringComparison.OrdinalIgnoreCase))
+                throw new IOException(changed);
+            using var held = store.LockExisting() ?? throw new IOException(changed);
+            var current = store.List().FirstOrDefault(x => x.Name.Equals(snapshot.Name, StringComparison.OrdinalIgnoreCase)) ?? throw new IOException(changed);
+            store.Delete(current);
         });
         Changed?.Invoke();
         _deleting.ContinueWith(t => dispatcher.BeginInvoke(() =>
         {
             var error = t.Exception?.InnerException?.Message;
             if (error != null) Log.Write(Loc.T($"Löschen fehlgeschlagen ({snapshot.Path}): {error}", $"Deleting failed ({snapshot.Path}): {error}"));
+            // Letzter Erfolg = neuestes verbliebenes Backup (nach dem Löschen des neuesten ist das nächste fällig früher).
+            Settings.LastSuccess = LatestIn(store.Destination, SystemMode);
+            Save();
             done(error);
             Changed?.Invoke();
         }));
@@ -316,6 +406,7 @@ internal sealed class BackupService
 
     public void Stop()
     {
+        _stopRequested = true;
         if (_systemRunning) SystemBackup.Stop();
         else _cts?.Cancel();
     }
@@ -331,7 +422,7 @@ internal sealed class BackupService
     /// <summary>„Dieses Backup überspringen“: den nächsten automatischen Termin auslassen.</summary>
     public void SkipNext()
     {
-        Settings.SkipUntil = DateTime.Now + Settings.Interval(Settings.Frequency == Frequency.Manual ? Frequency.Hourly : Settings.Frequency);
+        Settings.SkipNext(DateTime.Now);
         Save();
     }
 

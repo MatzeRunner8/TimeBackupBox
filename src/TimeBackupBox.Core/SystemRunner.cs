@@ -36,9 +36,22 @@ public sealed class EngineStatus
 {
     public string RunId { get; set; } = "";
     public bool Running { get; set; }
+    /// <summary>Lebenszeichen: wird während des Laufs alle paar Sekunden erneuert, auch wenn der Fortschritt steht.</summary>
     public DateTime Updated { get; set; }
+    /// <summary>Prozess des Dienstes – damit die Oberfläche erkennt, ob ein Lauf ohne Lebenszeichen noch läuft.</summary>
+    public int ProcessId { get; set; }
     public BackupProgress? Progress { get; set; }
     public EngineResult? Result { get; set; }
+}
+
+/// <summary>Wie die Oberfläche einen Systemlauf sieht, den sie angefordert hat.</summary>
+public enum RunState { Waiting, Running, Finished, Lost, NoResponse }
+
+/// <summary>Auftrag der Oberfläche an den Dienst (run.request): die Kennung des Laufs, den sie verfolgt.</summary>
+public sealed class RunRequest
+{
+    public string RunId { get; set; } = "";
+    public DateTime Requested { get; set; }
 }
 
 /// <summary>Ein Lauf der Systemsicherung, wie ihn der Systemdienst (TimeBackupBox.exe --engine als SYSTEM) ausführt.
@@ -51,40 +64,91 @@ public static class SystemRunner
 {
     public const string StatusFile = "status.json";
     public const string StopFile = "stop.request";
+    public const string RequestFile = "run.request";
+    /// <summary>So oft erneuert der Dienst sein Lebenszeichen.</summary>
+    public static readonly TimeSpan Heartbeat = TimeSpan.FromSeconds(5);
+    /// <summary>Ohne Lebenszeichen so lange gilt ein Lauf als verdächtig; beendet ist er erst, wenn auch sein Prozess fehlt.</summary>
+    public static readonly TimeSpan HeartbeatLost = TimeSpan.FromMinutes(2);
+    /// <summary>So lange darf der Dienst brauchen, bis er den angeforderten Lauf meldet.</summary>
+    public static readonly TimeSpan StartTimeout = TimeSpan.FromMinutes(1);
     public const string SnapshotRegistry = "shadowcopies.json";
     public const string EngineFolder = "engine";
 
     public static string EngineDir(string settingsDir) => Path.Combine(settingsDir, EngineFolder);
     public static string StatusPath(string settingsDir) => Path.Combine(EngineDir(settingsDir), StatusFile);
     public static string StopPath(string settingsDir) => Path.Combine(settingsDir, StopFile);
+    public static string RequestPath(string settingsDir) => Path.Combine(settingsDir, RequestFile);
 
-    public static EngineResult Run(string settingsDir, ISnapshotProvider snapshots, string? runId = null)
+    /// <summary>Die Kennung, unter der der Dienst den nächsten Lauf meldet (aus dem Auftrag der Oberfläche, sonst neu).</summary>
+    public static string TakeRunId(string settingsDir)
     {
-        var status = new EngineStatus { RunId = runId ?? Guid.NewGuid().ToString("N"), Running = true, Updated = DateTime.Now };
+        var path = RequestPath(settingsDir);
+        var request = Json.Read<RunRequest>(path, quiet: true);
+        try { File.Delete(path); } catch { }
+        return request?.RunId is { Length: > 0 and <= 64 } id && id.All(char.IsAsciiLetterOrDigit) ? id : Guid.NewGuid().ToString("N");
+    }
+
+    /// <summary>Wie steht der Lauf <paramref name="runId"/>, den die Oberfläche um <paramref name="requested"/> angefordert
+    /// hat? Ein Status mit anderer Kennung gehört zu einem früheren Lauf. Fehlt das Lebenszeichen, entscheidet der Prozess:
+    /// läuft er noch, ist der Lauf nur langsam; fehlt er, ist der Lauf abgebrochen.</summary>
+    public static RunState Judge(EngineStatus? status, string runId, DateTime requested, DateTime now, Func<int, bool> processAlive)
+    {
+        if (status == null || status.RunId != runId)
+            return now - requested > StartTimeout ? RunState.NoResponse : RunState.Waiting;
+        if (!status.Running) return RunState.Finished;
+        if (now - status.Updated <= HeartbeatLost) return RunState.Running;
+        return status.ProcessId > 0 && processAlive(status.ProcessId) ? RunState.Running : RunState.Lost;
+    }
+
+    /// <param name="beforeBackup">Vorarbeiten des Dienstes (WinRE einschalten, alte Schattenkopien entfernen) – laufen erst,
+    /// wenn der Lauf schon gemeldet ist, damit die Oberfläche ihn nicht für ausgeblieben hält.</param>
+    public static EngineResult Run(string settingsDir, ISnapshotProvider snapshots, string? runId = null, Action? beforeBackup = null)
+    {
+        var status = new EngineStatus
+        {
+            RunId = runId ?? TakeRunId(settingsDir), Running = true, Updated = DateTime.Now, ProcessId = Environment.ProcessId,
+        };
         var statusPath = StatusPath(settingsDir);
         var stopPath = StopPath(settingsDir);
-        void Publish()
+        var sync = new object();
+        bool Publish()
         {
-            status.Updated = DateTime.Now;
-            try { Json.Write(statusPath, status); } catch { } // die Oberfläche liest gleichzeitig; der nächste Stand kommt gleich
+            lock (sync)
+            {
+                status.Updated = DateTime.Now;
+                try { Json.Write(statusPath, status); return true; }
+                catch { return false; } // die Oberfläche liest gleichzeitig; der nächste Stand kommt gleich
+            }
         }
         try { File.Delete(stopPath); } catch { }
         Publish();
 
         BackupResult result;
-        try
+        // Lebenszeichen unabhängig vom Fortschritt: auch beim Kopieren einer riesigen Datei oder beim Anlegen der
+        // Schattenkopie sieht die Oberfläche, dass der Dienst noch arbeitet.
+        using (new Timer(_ => Publish(), null, Heartbeat, Heartbeat))
         {
-            var settings = Settings.Load(Path.Combine(settingsDir, "settings.json"));
-            result = Prepare(settings) is { } problem ? Failed(problem) : RunBackup(settings, snapshots, stopPath, p => { status.Progress = p; Publish(); });
+            try
+            {
+                beforeBackup?.Invoke();
+                var settings = Settings.Load(Path.Combine(settingsDir, "settings.json"));
+                result = Prepare(settings) is { } problem ? Failed(problem) : RunBackup(settings, snapshots, stopPath, p => { lock (sync) status.Progress = p; Publish(); });
+            }
+            catch (Exception ex)
+            {
+                Log.Write(Loc.T("Systemsicherung fehlgeschlagen: ", "System backup failed: ") + ex);
+                result = Failed(ex.Message);
+            }
+            lock (sync)
+            {
+                status.Running = false;
+                status.Result = EngineResult.From(result);
+            }
         }
-        catch (Exception ex)
-        {
-            Log.Write(Loc.T("Systemsicherung fehlgeschlagen: ", "System backup failed: ") + ex);
-            result = Failed(ex.Message);
-        }
-        status.Running = false;
-        status.Result = EngineResult.From(result);
-        Publish();
+        // Die Abschlussmeldung muss ankommen: sonst wartet die Oberfläche auf einen Lauf, der längst fertig ist.
+        var published = false;
+        for (var attempt = 0; attempt < 10 && !(published = Publish()); attempt++) Thread.Sleep(200 * (attempt + 1));
+        if (!published) Log.Write(Loc.T("Abschlussmeldung der Systemsicherung ließ sich nicht schreiben: ", "Could not write the system backup's final status: ") + statusPath);
         return status.Result;
     }
 
@@ -98,7 +162,36 @@ public static class SystemRunner
         var dest = s.ResolveDestination();
         if (dest == null || !Directory.Exists(dest))
             return Loc.T($"Das Backup-Volume „{s.DestinationLabel ?? s.Destination}“ ist nicht verbunden.", $"The backup disk “{s.DestinationLabel ?? s.Destination}” is not connected.");
-        return CheckDestination(dest, s.Sources);
+        return SourceProblem(s.Sources, s.Exclusions) ?? CheckDestination(dest, s.Sources);
+    }
+
+    /// <summary>Was eine Systemsicherung immer enthalten muss, damit die Rettung daraus Windows wiederherstellen kann.</summary>
+    private static readonly string[] Critical =
+    [
+        "Windows", @"Windows\System32", @"Windows\System32\config", @"Windows\System32\config\SYSTEM", @"Windows\System32\config\SOFTWARE",
+        @"Windows\System32\ntoskrnl.exe", @"Windows\System32\winload.efi", @"Windows\System32\winload.exe", @"Windows\System32\drivers",
+        @"Windows\System32\DriverStore", @"Windows\WinSxS", @"Windows\Boot",
+    ];
+
+    /// <summary>Taugen Quellen und Ausschlüsse für eine Systemsicherung? Das ganze Windows-Laufwerk muss dabei sein, und
+    /// nichts, ohne das Windows nicht startet, darf ausgeschlossen sein. null, wenn alles passt, sonst der Grund.</summary>
+    /// <param name="windowsRoot">Wurzel des Windows-Laufwerks (sonst die des laufenden Windows)</param>
+    public static string? SourceProblem(IEnumerable<string> sources, IEnumerable<string> exclusions, string? windowsRoot = null)
+    {
+        var root = windowsRoot ?? Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        var trimmed = Path.TrimEndingDirectorySeparator(root);
+        if (!sources.Any(s => Path.TrimEndingDirectorySeparator(s).Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
+            return Loc.T($"Die Systemsicherung muss das ganze Windows-Laufwerk {root} enthalten – sonst lässt sich daraus kein Windows wiederherstellen.",
+                         $"System backup must include the whole Windows drive {root} – otherwise no Windows can be restored from it.");
+        var rules = new ExclusionRules(exclusions, standard: true, systemBackup: true);
+        foreach (var rel in Critical)
+        {
+            var full = Path.Combine(root, rel);
+            if (rules.IsExcluded(full, Path.GetFileName(full)))
+                return Loc.T($"„{full}“ ist ausgeschlossen – ohne es lässt sich Windows nicht wiederherstellen. Bitte den Ausschluss entfernen.",
+                             $"“{full}” is excluded – without it Windows cannot be restored. Please remove the exclusion.");
+        }
+        return null;
     }
 
     /// <summary>Taugt das Ziel für die Systemsicherung? null, wenn ja, sonst der Grund. Der Dienst schreibt mit
@@ -144,12 +237,25 @@ public static class SystemRunner
             Snapshots = snapshots,
             SystemMetadata = true,
             OwnerSid = s.OwnerSid,
+            CompareContent = s.CompareContent,
         };
         var result = new BackupEngine(options).Run(cts.Token, new Progress(progress));
         if (result.Success && result.Snapshot != null)
         {
-            SaveBootSettings(result.Snapshot.Path);
-            SaveVolumeSettings(result.Snapshot.Path, options.Sources);
+            var extra = SaveBootSettings(result.Snapshot.Path) + SaveVolumeSettings(result.Snapshot.Path, options.Sources);
+            // Die beiden Dateien entstehen nach der Buchung des Stands; sie gehören trotzdem zum belegten Platz.
+            try { new BackupStore(options.Destination, options.Machine).RecordExtra(extra); } catch (Exception ex) { Log.Write(ex.Message); }
+            // Damit die Rettung die Ablage auch tief in Unterordnern findet (und sie nie als Ziel anbietet). Erst nach einem
+            // erfolgreichen Lauf und ganz zuletzt (bestmöglich: das fertige Backup bleibt gültig, was auch passiert), und mit
+            // Systemrechten nur in die Wurzel des Laufwerksbuchstabens: die Datei dort wird nie über eine Verknüpfung gelesen
+            // oder geschrieben.
+            try
+            {
+                if (!RescueMedia.Findable(options.Destination) && !RescueMedia.Register(options.Destination, driveRootOnly: true))
+                    Log.Write(Loc.T($"Hinweis: Die Rettung findet die Ablage in {options.Destination} nicht von selbst (zu tief und nicht registrierbar). Ein Ordner höchstens drei Ebenen unter der Laufwerkswurzel ist sicherer.",
+                                    $"Note: the rescue does not find the store in {options.Destination} by itself (too deep and not registrable). A folder at most three levels below the drive root is safer."));
+            }
+            catch (Exception ex) { Log.Write(Loc.T("Ablage nicht registriert: ", "Store not registered: ") + ex.Message); }
         }
         return result;
     }
@@ -158,7 +264,8 @@ public static class SystemRunner
     /// kurze 8.3-Namen anlegt („C shortnames-disabled=1“). Die Wiederherstellung stellt das neue Laufwerk genauso ein.</summary>
     public const string VolumeSettingsFile = "volumes.txt";
 
-    private static void SaveVolumeSettings(string snapshot, IEnumerable<string> sources)
+    /// <returns>Größe der geschriebenen Datei (0, wenn keine entstand)</returns>
+    private static long SaveVolumeSettings(string snapshot, IEnumerable<string> sources)
     {
         try
         {
@@ -167,9 +274,12 @@ public static class SystemRunner
             var lines = sources.Select(Path.GetPathRoot).Where(r => r is { Length: 3 }).Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(r => $"{r![0]} shortnames-disabled={FileOps.ShortNamesDisabled(r) switch { true => "1", false => "0", null => "?" }}"
                              + (Disks.MountedDevicesId(r) is { } id ? " id=" + Convert.ToHexString(id) : ""));
-            File.WriteAllLines(Path.Combine(snapshot, VolumeSettingsFile), lines);
+            var file = Path.Combine(snapshot, VolumeSettingsFile);
+            File.WriteAllLines(file, lines);
+            return new FileInfo(file).Length;
         }
         catch (Exception ex) { Log.Write(Loc.T("Laufwerkseinstellungen nicht gesichert: ", "Volume settings not saved: ") + ex.Message); }
+        return 0;
     }
 
     /// <summary>Ein Wert aus <see cref="VolumeSettingsFile"/> für ein Laufwerk („shortnames-disabled“, „id“); null, wenn unbekannt.</summary>
@@ -206,7 +316,8 @@ public static class SystemRunner
     /// hinterlässt: der erste Lauf des Systemdienstes schaltet dann die Windows-Wiederherstellung (WinRE) wieder ein.</summary>
     public const string WinReMarker = "winre-enable.pending";
 
-    private static void SaveBootSettings(string snapshot)
+    /// <returns>Größe der geschriebenen Datei (0, wenn keine entstand)</returns>
+    private static long SaveBootSettings(string snapshot)
     {
         try
         {
@@ -216,9 +327,13 @@ public static class SystemRunner
             })!;
             var output = p.StandardOutput.ReadToEnd();
             p.WaitForExit(15000);
-            if (p.ExitCode == 0) File.WriteAllText(Path.Combine(snapshot, BootSettingsFile), output);
+            if (p.ExitCode != 0) return 0;
+            var file = Path.Combine(snapshot, BootSettingsFile);
+            File.WriteAllText(file, output);
+            return new FileInfo(file).Length;
         }
         catch (Exception ex) { Log.Write(Loc.T("Start-Einstellungen nicht gesichert: ", "Boot settings not saved: ") + ex.Message); }
+        return 0;
     }
 
     private sealed class Progress(Action<BackupProgress> report) : IProgress<BackupProgress>

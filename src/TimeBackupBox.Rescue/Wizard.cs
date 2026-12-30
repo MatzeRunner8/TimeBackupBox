@@ -71,22 +71,36 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         Ui.Info(Loc.T("Firmware: ", "Firmware: ") + (Disks.IsUefi() ? "UEFI" : "BIOS") + (InWinPe ? Loc.T(", Rettungssystem", ", recovery environment") : ""));
     }
 
-    /// <summary>Systemsicherungen auf allen Laufwerken (bis drei Ordner tief), neueste zuerst.</summary>
+    /// <summary>Von Hand angegebene Ordner, in denen zusätzlich gesucht wird.</summary>
+    private static readonly List<string> ExtraPlaces = [];
+
+    /// <summary>Systemsicherungen auf allen Laufwerken (registrierte Ablagen und bis drei Ordner tief) und in von Hand
+    /// angegebenen Ordnern, neueste zuerst.</summary>
     public static List<Found> FindBackups()
     {
         var list = new List<Found>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Collect(IEnumerable<string> stores, string drive, string label)
+        {
+            foreach (var db in stores)
+                foreach (var machine in Directory.EnumerateDirectories(db))
+                    foreach (var snap in Directory.EnumerateDirectories(machine))
+                        if (BackupStore.ParseName(Path.GetFileName(snap)) is { } date && SystemRestore.IsSystemBackup(snap) && seen.Add(Path.GetFullPath(snap)))
+                            list.Add(new Found(snap, Path.GetFileName(machine), date, drive, label));
+        }
         foreach (var d in DriveInfo.GetDrives())
         {
             try
             {
                 if (!d.IsReady || d.DriveType is DriveType.CDRom or DriveType.NoRootDirectory or DriveType.Ram) continue;
-                foreach (var db in RescueMedia.FindStores(d.RootDirectory.FullName, 3))
-                    foreach (var machine in Directory.EnumerateDirectories(db))
-                        foreach (var snap in Directory.EnumerateDirectories(machine))
-                            if (BackupStore.ParseName(Path.GetFileName(snap)) is { } date && SystemRestore.IsSystemBackup(snap))
-                                list.Add(new Found(snap, Path.GetFileName(machine), date, d.RootDirectory.FullName, d.VolumeLabel));
+                Collect(RescueMedia.FindStores(d.RootDirectory.FullName, RescueMedia.SearchDepth), d.RootDirectory.FullName, d.VolumeLabel);
             }
             catch { } // Laufwerk nicht lesbar
+        }
+        foreach (var place in ExtraPlaces)
+        {
+            try { Collect(RescueMedia.FindStores(place, 8), Path.GetPathRoot(place) ?? place, place); }
+            catch { }
         }
         return list.OrderByDescending(f => f.Date).ToList();
     }
@@ -128,16 +142,18 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             if (found.Count > 0) break;
             Ui.Warn(Loc.T("Keine Systemsicherung gefunden. Ist das Backup-Laufwerk angeschlossen? (USB-Laufwerke brauchen nach dem Einstecken ein paar Sekunden.)",
                           "No system backup found. Is the backup drive connected? (USB drives need a few seconds after plugging in.)"));
-            Ui.Info("  [1] " + Loc.T("Neu suchen", "Search again") + "    [2] " + Loc.T("Verschlüsseltes Laufwerk entsperren (BitLocker)", "Unlock an encrypted drive (BitLocker)"));
-            var again = Ui.Choose(Loc.T("Auswahl", "Choice"), [1, 2], 1);
+            Ui.Info("  [1] " + Loc.T("Neu suchen", "Search again") + "    [2] " + Loc.T("Verschlüsseltes Laufwerk entsperren (BitLocker)", "Unlock an encrypted drive (BitLocker)")
+                    + "    [3] " + Loc.T("In einem Ordner suchen", "Search a folder"));
+            var again = Ui.Choose(Loc.T("Auswahl", "Choice"), [1, 2, 3], 1);
             if (again == null) return false;
             if (again == 2) Unlock();
+            if (again == 3 && Ui.Ask(Loc.T("Ordner (etwa E:\\Sicherungen\\Büro):", "Folder (e.g. E:\\Backups\\Office):"))?.Trim().Trim('"') is { Length: > 2 } place)
+            {
+                if (Directory.Exists(place)) ExtraPlaces.Add(Path.GetFullPath(place));
+                else Ui.Warn(Loc.T("Diesen Ordner gibt es nicht.", "That folder does not exist."));
+            }
         }
-        var shown = found.Take(20).ToList();
-        Ui.Info();
-        for (var i = 0; i < shown.Count; i++) Ui.Info($"  [{i + 1}] {shown[i].Describe()}");
-        if (Ui.Choose(Loc.T("Welche Sicherung?", "Which backup?"), Enumerable.Range(1, shown.Count).ToList(), 1) is not { } pick) return false;
-        var backup = shown[pick - 1];
+        if (PickBackup(found) is not { } backup) return false;
 
         // 2. Quelle (bei mehreren gesicherten Laufwerken; Windows liegt in „C“)
         var roots = SystemRestore.Roots(backup.Snapshot);
@@ -149,12 +165,24 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             if (Ui.Choose(Loc.T("Welches wiederherstellen?", "Which one to restore?"), Enumerable.Range(1, roots.Count).ToList(), roots.IndexOf(root!) + 1) is not { } r) return false;
             root = roots[r - 1];
         }
-        if (root == null || !File.Exists(Path.Combine(backup.Snapshot, root, @"Windows\System32\config\SYSTEM")))
+        if (root == null || !File.Exists(Path.Combine(backup.Snapshot, root, SystemRestore.SystemHive)))
         {
             Ui.Error(Loc.T($"In „{root}“ liegt kein Windows. Startfähig wiederherstellen lässt sich nur das Windows-Laufwerk.",
                            $"“{root}” holds no Windows. Only the Windows drive can be restored bootable."));
             return false;
         }
+        // Vollständig prüfen, bevor ein Datenträger gewählt wird: eine beschädigte oder unvollständige Sicherung darf
+        // nie dazu führen, dass ein Datenträger gelöscht wird.
+        Ui.Step(Loc.T("Sicherung wird geprüft …", "Checking the backup …"));
+        RestoreSource source;
+        try { source = SystemRestore.Validate(backup.Snapshot, root); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            Ui.Error(Loc.T("Diese Sicherung lässt sich nicht wiederherstellen: ", "This backup cannot be restored: ") + ex.Message);
+            Ui.Info(Loc.T("Nichts wurde verändert. Wähle eine andere (ältere) Sicherung.", "Nothing was changed. Choose another (older) backup."));
+            return false;
+        }
+        Ui.Info(Loc.T($"  in Ordnung – {source.Entries:N0} Einträge", $"  fine – {source.Entries:N0} entries"));
 
         // 3. Größe
         Ui.Step(Loc.T("Größe wird ermittelt …", "Measuring size …"));
@@ -169,9 +197,14 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         Ui.Info();
         Ui.Info(Loc.T("Datenträger:", "Disks:"));
         var choices = new List<DiskInfo>();
+        var sourceDisks = Disks.DisksOf(backup.Snapshot);
         foreach (var d in disks)
         {
-            var why = blocked.TryGetValue(d.Number, out var b) ? b : d.Size < needed ? Loc.T("zu klein", "too small") : null;
+            var why = blocked.TryGetValue(d.Number, out var b) ? b
+                : sourceDisks.Contains(d.Number) ? Loc.T("Backups", "backups")
+                : d.DataPartitions < 0 ? Loc.T("Partitionstabelle nicht lesbar", "partition table not readable")
+                : Disks.Ambiguous(d, disks) ? Loc.T("nicht eindeutig erkennbar – ein baugleicher Datenträger steckt ebenfalls", "not uniquely identifiable – an identical disk is attached too")
+                : d.Size < needed ? Loc.T("zu klein", "too small") : null;
             if (why != null) { Ui.Info($"   –   {d.Describe()}   ({why} – {Loc.T("nicht wählbar", "not selectable")})"); continue; }
             choices.Add(d);
             Ui.Info($"  [{choices.Count}] {d.Describe()}");
@@ -197,6 +230,22 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         Ui.Info();
         Ui.Warn(Loc.T($"ACHTUNG: Datenträger {target.Describe()} wird vollständig gelöscht.", $"WARNING: disk {target.Describe()} will be erased completely."));
         if (target.DataPartitions > 0) Ui.Warn(Loc.T("Auf ihm liegen Partitionen mit Daten – sie gehen verloren.", "It holds partitions with data – they will be lost."));
+        // Gründlich, auch tief und in System- und Programmordnern: so fallen auch Ablagen älterer Versionen auf, die nirgends
+        // registriert sind. Liegt dort eine, wird nicht gelöscht.
+        if (target.Volumes.Count > 0) Ui.Step(Loc.T("Datenträger wird nach Backups durchsucht …", "Searching the disk for backups …"));
+        var scans = target.Volumes.SelectMany(v => v.Mounts).Select(m => RescueMedia.Scan(m, RescueMedia.StickDepth, thorough: true)).ToList();
+        if (scans.SelectMany(s => s.Stores).FirstOrDefault() is { } hit)
+        {
+            Ui.Error(Loc.T($"Auf diesem Datenträger liegen Backups ({hit}) – er wird nicht gelöscht. Bitte einen anderen Datenträger wählen.",
+                           $"This disk holds backups ({hit}) – it will not be erased. Please choose another disk."));
+            return false;
+        }
+        if (target.UnreadablePartitions > 0)
+            Ui.Warn(Loc.T("Er hat Partitionen, die sich nicht lesen lassen (verschlüsselt oder fremdes Dateisystem). Liegen dort Backups, gehen sie verloren.",
+                          "It has partitions that cannot be read (encrypted or a foreign file system). Any backups there will be lost."));
+        if (scans.Any(s => !s.Complete))
+            Ui.Warn(Loc.T("Er ließ sich nicht vollständig nach Backups durchsuchen (sehr tiefe oder nicht lesbare Ordner). Liegen dort Backups, gehen sie verloren.",
+                          "It could not be searched completely for backups (very deep or unreadable folders). Any backups there will be lost."));
         Ui.Warn(Loc.T($"Danach kommt dorthin das Windows aus der Sicherung {Loc.From(backup.Date)} ({backup.Machine}).",
                       $"Then the Windows from the backup {Loc.From(backup.Date)} ({backup.Machine}) goes there."));
         if (Ui.Ask(Loc.T($"Zur Bestätigung die Datenträgernummer {target.Number} eingeben (alles andere bricht ab):",
@@ -212,14 +261,15 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         _warnings = 0;
         try
         {
-            // Unmittelbar vor dem Löschen: steckt unter der Nummer noch derselbe Datenträger, und ist er weiterhin frei?
-            var now = Disks.List().FirstOrDefault(d => d.Number == target.Number);
-            if (now == null || now.Identity != target.Identity || Blocked(FindBackups()).ContainsKey(target.Number))
-                throw new InvalidOperationException(Loc.T("Die Datenträger haben sich geändert (eingesteckt oder abgezogen?). Zur Sicherheit wurde nichts gelöscht – bitte neu starten.",
-                                                          "The disks have changed (plugged in or removed?). For safety nothing was erased – please start again."));
+            // Unmittelbar vor dem Löschen: ist die Sicherung noch da und unverändert, steckt unter der Nummer eindeutig noch
+            // derselbe Datenträger, und ist er weiterhin frei?
             var uefi = Disks.IsUefi();
-            Ui.Step(Loc.T($"Datenträger wird eingerichtet ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …", $"Setting up the disk ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …"));
-            var (win, system, cloned) = Partition(target.Number, uefi, SystemRunner.VolumeIdIn(backup.Snapshot, root));
+            var volumeId = SystemRunner.VolumeIdIn(backup.Snapshot, root);
+            var (win, system, cloned) = RestoreGate.Wipe(source, target, Disks.List, Blocked(FindBackups()).Keys.ToList(), Disks.DisksOf(backup.Snapshot), d =>
+            {
+                Ui.Step(Loc.T($"Datenträger wird eingerichtet ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …", $"Setting up the disk ({(uefi ? "UEFI/GPT" : "BIOS/MBR")}) …"));
+                return Partition(d.Number, uefi, volumeId);
+            });
             windows = win;
             // Kurze 8.3-Namen: beim Anlegen aus (NTFS soll keine erfinden), zum Setzen der gesicherten an, danach wie im Original.
             SetShortNameCreation(windows, enabled: false);
@@ -241,6 +291,17 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             RestoreWinRe(windows);
             MakeBootable(windows, system, uefi, backup.Snapshot);
 
+            // Erst wenn alles auf dem Datenträger steht, „Fertig“ melden: wer danach ausschaltet (oder wenn der Strom ausfällt),
+            // verlöre sonst, was Windows noch im Speicher hält – zuletzt geschrieben sind WinRE, Zeiten, Rechte und Startdateien.
+            Ui.Step(Loc.T("Daten werden auf den Datenträger geschrieben …", "Writing data to the disk …"));
+            foreach (var volume in new[] { windows, system }.OfType<string>())
+                if (!FileOps.FlushVolume(volume))
+                {
+                    Ui.Warn(Loc.T($"Nicht sicher, dass alles auf {volume} geschrieben ist – bitte mit Enter neu starten, nicht ausschalten.",
+                                  $"Not sure that everything on {volume} is written – please restart with Enter, do not switch off."));
+                    _warnings++;
+                }
+
             var duration = (DateTime.Now - started).ToString(@"hh\:mm\:ss");
             if (_warnings == 0) Ui.Ok(Loc.T($"Fertig nach {duration}. Windows ist wiederhergestellt.", $"Done after {duration}. Windows has been restored."));
             else Ui.Warn(Loc.T($"Fertig nach {duration}, mit {_warnings:N0} Warnungen – Einzelheiten im Protokoll.", $"Done after {duration}, with {_warnings:N0} warnings – details in the log."));
@@ -256,6 +317,34 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             return false;
         }
         finally { SaveLog(windows); }
+    }
+
+    /// <summary>Sicherung wählen: erst den PC (bei mehreren), dann seine Sicherungen seitenweise, neueste zuerst.</summary>
+    private static Found? PickBackup(List<Found> found)
+    {
+        var machines = found.Select(f => f.Machine).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var list = found;
+        if (machines.Count > 1)
+        {
+            Ui.Info();
+            for (var i = 0; i < machines.Count; i++)
+                Ui.Info($"  [{i + 1}] {machines[i]}  ({found.Count(f => f.Machine.Equals(machines[i], StringComparison.OrdinalIgnoreCase)):N0} {Loc.T("Sicherungen", "backups")})");
+            if (Ui.Choose(Loc.T("Welcher PC?", "Which PC?"), Enumerable.Range(1, machines.Count).ToList(), 1) is not { } m) return null;
+            list = found.Where(f => f.Machine.Equals(machines[m - 1], StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+        const int Page = 20;
+        for (var start = 0; ;)
+        {
+            var shown = list.Skip(start).Take(Page).ToList();
+            var more = start + Page < list.Count;
+            Ui.Info();
+            for (var i = 0; i < shown.Count; i++) Ui.Info($"  [{i + 1}] {shown[i].Describe()}");
+            if (more) Ui.Info("  [0] " + Loc.T($"Ältere zeigen ({list.Count - start - Page:N0} weitere)", $"Show older ({list.Count - start - Page:N0} more)"));
+            var allowed = Enumerable.Range(more ? 0 : 1, shown.Count + (more ? 1 : 0)).ToList();
+            if (Ui.Choose(Loc.T("Welche Sicherung?", "Which backup?"), allowed, 1) is not { } pick) return null;
+            if (pick == 0) { start += Page; continue; }
+            return shown[pick - 1];
+        }
     }
 
     /// <summary>Kurze 8.3-Namen auf dem Volume an- oder abschalten (Gerätesteuerung, sonst fsutil).</summary>
@@ -319,14 +408,15 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
 
         // Die neue Windows-Partition bekommt die Kennung der alten: dann erkennt Windows sie über seine Registry
         // (MountedDevices) als sein C: wieder, samt Volume-Kennung – ohne dass die Registry angefasst werden muss.
-        // Nur, wenn kein anderer Datenträger dieselbe Kennung trägt (etwa die alte Platte, noch angeschlossen).
+        // Nur, wenn kein anderer Datenträger dieselbe Kennung trägt (etwa die alte Platte, noch angeschlossen). Der Ziel-
+        // Datenträger selbst zählt nicht: Er wird gleich geleert (etwa beim Zurückspielen auf dieselbe Platte).
         if (uefi)
         {
             Guid? clone = null;
             if (originalId is { Length: 24 } && originalId.AsSpan(0, 8).SequenceEqual("DMIO:ID:"u8))
             {
                 var guid = new Guid(originalId.AsSpan(8, 16));
-                if (!Disks.GptPartitionIds().Any(p => p.Id == guid)) clone = guid;
+                if (!Disks.GptPartitionIds().Any(p => p.Disk != disk && p.Id == guid)) clone = guid;
                 else if (test) { clone = Guid.NewGuid(); Ui.Log.Add($"Test: Kennung {guid} ist vergeben (laufendes Windows) – Ersatz {clone}"); }
                 else Ui.Log.Add($"Partitionskennung {guid} ist schon vergeben (alte Platte noch angeschlossen?) – Laufwerksbuchstabe über die Registry");
             }
@@ -362,7 +452,7 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
         {
             var signature = BitConverter.ToUInt32(originalId, 0);
             var offset = BitConverter.ToInt64(originalId, 4);
-            if (!Disks.MbrSignatures().Any(m => m.Signature == signature) && offset >= 1 << 20 && offset % 1024 == 0)
+            if (!Disks.MbrSignatures().Any(m => m.Disk != disk && m.Signature == signature) && offset >= 1 << 20 && offset % 1024 == 0)
             {
                 mbr = $"uniqueid disk id={signature:X8}\n";
                 cloned = true;
@@ -614,6 +704,7 @@ internal sealed partial class Wizard(bool test, int? presetDisk = null)
             {
                 Directory.CreateDirectory(dir);
                 File.WriteAllLines(Path.Combine(dir, name), Ui.Log);
+                FileOps.FlushVolume(dir);
                 Ui.Info(Loc.T("Protokoll: ", "Log: ") + Path.Combine(dir, name));
             }
             catch { }

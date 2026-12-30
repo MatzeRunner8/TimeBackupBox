@@ -37,6 +37,9 @@ public sealed class Settings
     /// <summary>Höchstens so viel Platz für Backups (in GB); 0 = ohne Limit.</summary>
     public int DiskLimitGB { get; set; }
     public Compression Compression { get; set; } = Compression.Strong;
+    /// <summary>Gründlicher Vergleich: Dateien mit gleicher Größe und Änderungszeit werden trotzdem Byte für Byte mit dem
+    /// letzten Backup verglichen (findet Änderungen von Programmen, die die Zeit zurücksetzen; liest dafür alles).</summary>
+    public bool CompareContent { get; set; }
     public bool StartWithWindows { get; set; } = true;
     public bool Notifications { get; set; } = true;
     public bool Paused { get; set; }
@@ -47,6 +50,8 @@ public sealed class Settings
     public bool LastErrorIsSpace { get; set; }
     /// <summary>„Dieses Backup überspringen“: der nächste geplante Termin wird ausgelassen.</summary>
     public DateTime? SkipUntil { get; set; }
+    /// <summary><see cref="SkipUntil"/> kommt von einem Lauf, den der Benutzer gestoppt hat (Pause bis zum nächsten Termin).</summary>
+    public bool SkipAfterStop { get; set; }
     /// <summary>Wann zuletzt über <see cref="LastError"/> benachrichtigt wurde (derselbe Fehler meldet sich höchstens täglich).</summary>
     public DateTime? LastErrorNotified { get; set; }
     /// <summary>Ordner mit echten Problemen im letzten Lauf; gemeldet wird nur, was neu dazukommt.</summary>
@@ -113,6 +118,26 @@ public sealed class Settings
         return next < now ? now : next;
     }
 
+    /// <summary>„Dieses Backup überspringen“: den fälligen Termin auslassen – gerechnet vom Termin, nicht vom Klick
+    /// (letztes Backup 10:00, stündlich, Klick um 10:05: nicht 11:00, sondern 12:00).</summary>
+    public void SkipNext(DateTime now)
+    {
+        var interval = Interval(Frequency == Frequency.Manual ? Frequency.Hourly : Frequency);
+        var due = NextBackup(now) ?? now;
+        SkipUntil = due + interval;
+        SkipAfterStop = false;
+    }
+
+    /// <summary>Der Benutzer hat einen Lauf gestoppt: bis zum nächsten regulären Termin pausieren, statt beim nächsten
+    /// Takt gleich wieder zu starten.</summary>
+    public void StoppedByUser(DateTime now)
+    {
+        if (Frequency == Frequency.Manual) return;
+        var interval = Interval(Frequency);
+        SkipUntil = LastSuccess is { } last && last <= now ? last + interval * Math.Floor((now - last) / interval + 1) : now + interval;
+        SkipAfterStop = true;
+    }
+
     private static DateTime Max(DateTime a, DateTime b) => a > b ? a : b;
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
 
@@ -125,7 +150,9 @@ public sealed class Settings
         if (r.Success)
         {
             var first = LastSuccess == null;
-            LastSuccess = r.Snapshot!.Date;
+            // Nach der Uhr, nicht nach dem Namen: nach einer zurückgestellten Uhr liegt der Name in der Zukunft, und die
+            // automatischen Backups setzten aus, bis die Uhr dort ankommt.
+            LastSuccess = r.Snapshot!.Date < now ? r.Snapshot.Date : now;
             LastError = null;
             LastErrorIsSpace = false;
             LastErrorNotified = null;

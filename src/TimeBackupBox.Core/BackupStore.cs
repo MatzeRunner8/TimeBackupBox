@@ -30,6 +30,31 @@ public sealed class BackupInfo
     public List<LargeFile> Largest { get; set; } = [];
     public List<string> Sources { get; set; } = [];
     public string Version { get; set; } = "";
+    /// <summary>Ältere Fassungen, die dieser Lauf aus einem früheren Backup übernommen hat, weil das Original gerade nicht
+    /// lesbar war (Quelle nicht verbunden, Datei gesperrt, kein Zugriff). Ohne sie fehlte die letzte brauchbare Kopie,
+    /// sobald das ältere Backup ausgedünnt wird.</summary>
+    public List<CarriedItem> Carried { get; set; } = [];
+    /// <summary>So viele Dateien stammen aus einer übernommenen älteren Fassung.</summary>
+    public long FilesCarried { get; set; }
+    /// <summary>„system“ für die Systemsicherung, sonst „folders“ (leer bei Backups vor 1.5.0 Build 26).</summary>
+    public string Kind { get; set; } = "";
+}
+
+/// <summary>Eine übernommene ältere Fassung: <see cref="Since"/> ist der Zeitpunkt des Backups, in dem sie zuletzt
+/// wirklich gelesen wurde.</summary>
+public sealed class CarriedItem
+{
+    public string Path { get; set; } = "";
+    public DateTime Since { get; set; }
+    public string Reason { get; set; } = "";
+}
+
+/// <summary>Liegt in einem angefangenen Backup (.inProgress): wofür es angefangen wurde. Passt das beim Fortsetzen nicht
+/// mehr (andere Sicherungsart), wird neu begonnen statt Fremdes zu veröffentlichen.</summary>
+public sealed class PartialRun
+{
+    public string Kind { get; set; } = "";
+    public List<string> Sources { get; set; } = [];
 }
 
 /// <summary>Buchführung der Ablage: wie viel Platz die fertigen Backups belegen (jede Datei nur einmal, auch wenn
@@ -63,6 +88,8 @@ public sealed class BackupStore
     public const string LockFile = ".lock";
     public const string InProgressSuffix = ".inProgress";
     public const string DeletingSuffix = ".deleting";
+    /// <summary>Kennzeichen eines angefangenen Laufs (<see cref="PartialRun"/>), wird vor dem Abschluss entfernt.</summary>
+    public const string RunFile = "run.json";
     public const string NameFormat = "yyyy-MM-dd-HHmmss";
 
     public string Destination { get; }
@@ -109,6 +136,23 @@ public sealed class BackupStore
 
     public Snapshot? Latest => List().LastOrDefault();
 
+    /// <summary>Name für ein gerade fertiges Backup: nach der Uhr, aber immer nach dem bisher neuesten. Sonst sortierte es
+    /// sich nach einer Zeitumstellung (doppelte Stunde) oder einer zurückgestellten Uhr vor ältere Backups ein, gälte beim
+    /// Ausdünnen als das ältere seiner Stunde und wäre gleich wieder weg – und „das neueste“ hätte den alten Inhalt.</summary>
+    public string NextName(DateTime done)
+    {
+        var d = new DateTime(done.Ticks - done.Ticks % TimeSpan.TicksPerSecond, done.Kind);
+        if (Latest is { } latest && d <= latest.Date)
+        {
+            Log.Write(Loc.T($"Uhrzeit {NameFor(d)} liegt nicht nach dem letzten Backup {latest.Name} (Zeitumstellung oder Uhr verstellt) – das neue Backup wird danach eingeordnet.",
+                            $"Time {NameFor(d)} is not after the last backup {latest.Name} (clock change or clock set back) – the new backup is placed after it."));
+            d = latest.Date.AddSeconds(1);
+        }
+        while (Directory.Exists(Path.Combine(MachineDir, NameFor(d))) || Directory.Exists(Path.Combine(MachineDir, NameFor(d) + DeletingSuffix)))
+            d = d.AddSeconds(1);
+        return NameFor(d);
+    }
+
     public string? FindInProgress() =>
         Directory.Exists(MachineDir) ? Directory.EnumerateDirectories(MachineDir, "*" + InProgressSuffix).OrderBy(p => p).LastOrDefault() : null;
 
@@ -116,6 +160,15 @@ public sealed class BackupStore
     {
         get => Json.Read<StoreState>(Path.Combine(MachineDir, StateFile)) ?? new StoreState();
         set { Directory.CreateDirectory(MachineDir); Json.Write(Path.Combine(MachineDir, StateFile), value); }
+    }
+
+    /// <summary>Sperre nur auf eine schon vorhandene Ablage: legt nichts an (zum Löschen – ein inzwischen gewechseltes
+    /// Laufwerk bekommt so keine Ordner). null, wenn es die Ablage hier nicht gibt.</summary>
+    public IDisposable? LockExisting()
+    {
+        if (!Directory.Exists(MachineDir)) return null;
+        try { return new FileStream(Path.Combine(MachineDir, LockFile), FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose); }
+        catch (IOException) { throw new StoreBusyException(); }
     }
 
     /// <summary>Sperrt die Ablage für Backup und Löschen (auch gegen andere Programme und Benutzer).
@@ -171,6 +224,24 @@ public sealed class BackupStore
         return total;
     }
 
+    /// <summary>Die gespeicherte Zahl ist nicht sicher: beim nächsten Bedarf neu zählen.</summary>
+    public void ForgetUsage()
+    {
+        var st = State;
+        st.Snapshots = null;
+        State = st;
+    }
+
+    /// <summary>Nachträglich in ein fertiges Backup geschriebene Dateien (etwa die Laufwerksliste der Systemsicherung)
+    /// kommen zum belegten Platz hinzu.</summary>
+    public void RecordExtra(long bytes)
+    {
+        if (bytes <= 0) return;
+        var st = State;
+        st.UsageBytes += bytes;
+        State = st;
+    }
+
     /// <summary>Ein neues Backup ist fertig: sein neu belegter Platz kommt hinzu.</summary>
     public void RecordAdded(string name, long bytes)
     {
@@ -215,10 +286,19 @@ public sealed class BackupStore
     }
 
     /// <summary>Löscht einen Ordnerbaum; schreibgeschützte Dateien werden entfernt, ohne den Schutz ihrer Hardlinks in
-    /// anderen Backups aufzuheben. Verknüpfungspunkte werden als solche gelöscht, ihr Ziel bleibt unberührt.
+    /// anderen Backups aufzuheben. Verknüpfungspunkte werden als solche gelöscht, ihr Ziel bleibt unberührt – auch wenn
+    /// der übergebene Ordner selbst einer ist (etwa ein Ordner, der inzwischen eine Junction ist).
     /// Gibt den frei gewordenen Platz zurück.</summary>
     public static long DeleteTree(string dir)
     {
+        // Zuerst die Wurzel selbst: eine Junction oder ein Ordner-Symlink wird nur als Verweis entfernt. Lassen sich ihre
+        // Attribute nicht lesen, wirft GetAttributes – lieber abbrechen, als durch einen Verweis hindurch zu löschen.
+        var rootAttributes = File.GetAttributes(dir);
+        if ((rootAttributes & FileAttributes.ReparsePoint) != 0)
+        {
+            Directory.Delete(dir, false);
+            return 0;
+        }
         long freed = 0;
         var all = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
         foreach (var f in Directory.GetFiles(dir, "*", all)) freed += FileOps.DeleteFile(f);

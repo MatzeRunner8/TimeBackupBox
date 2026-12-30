@@ -11,8 +11,12 @@ public sealed record VolumeInfo(string Name, List<string> Mounts, string Label, 
 }
 
 /// <summary>Ein physischer Datenträger (\\.\PhysicalDriveN) mit den Laufwerken darauf. <see cref="DataPartitions"/> zählt
-/// Partitionen mit Daten (ohne EFI, MSR, Wiederherstellung) – auch solche, die Windows nicht lesen kann.</summary>
-public sealed record DiskInfo(int Number, long Size, string Model, int BusType, bool Removable, List<VolumeInfo> Volumes, int DataPartitions = 0)
+/// Partitionen mit Daten (ohne EFI, MSR, Wiederherstellung) – auch solche, die Windows nicht lesen kann; -1, wenn die
+/// Partitionstabelle nicht lesbar ist (dann ist unbekannt, was darauf liegt).</summary>
+/// <param name="Serial">Seriennummer laut Gerät (leer, wenn es keine meldet)</param>
+/// <param name="LayoutId">Kennung der Partitionstabelle: GPT-Datenträger-GUID oder MBR-Signatur (leer bei leeren Datenträgern)</param>
+public sealed record DiskInfo(int Number, long Size, string Model, int BusType, bool Removable, List<VolumeInfo> Volumes, int DataPartitions = 0,
+                              string Serial = "", string LayoutId = "")
 {
     public bool IsUsb => BusType == 7;
     public bool IsVirtual => BusType is 14 or 15;
@@ -23,8 +27,16 @@ public sealed record DiskInfo(int Number, long Size, string Model, int BusType, 
     /// <summary>Partitionen mit Daten, die Windows nicht lesen kann (verschlüsselt, Linux, beschädigt …).</summary>
     public int UnreadablePartitions => Math.Max(0, DataPartitions - ReadableVolumes);
 
-    /// <summary>Erkennungsmerkmal, um vor dem Löschen zu prüfen, ob unter der Nummer noch derselbe Datenträger steckt.</summary>
-    public string Identity => $"{Size}|{Model}|{BusType}";
+    /// <summary>Erkennungsmerkmal, um vor dem Löschen zu prüfen, ob unter der Nummer noch derselbe Datenträger steckt:
+    /// neben Größe, Modell und Anschluss auch Seriennummer und Kennung der Partitionstabelle (baugleiche Sticks gleichen
+    /// sich sonst in allem).</summary>
+    public string Identity => $"{Size}|{Model}|{BusType}|{Serial}|{LayoutId}";
+
+    /// <summary>Kurzform von <see cref="Identity"/> für die Befehlszeile (App → Rettungsprogramm).</summary>
+    public string IdentityKey => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Identity)))[..16];
+
+    /// <summary>Ohne Partitionen und Laufwerke: hier geht beim Löschen nichts verloren.</summary>
+    public bool IsBlank => DataPartitions == 0 && Volumes.Count == 0;
 
     public string BusName => BusType switch
     {
@@ -37,6 +49,7 @@ public sealed record DiskInfo(int Number, long Size, string Model, int BusType, 
         var parts = Volumes.Select(v => v.Describe()).ToList();
         if (UnreadablePartitions > 0) parts.Add(Loc.T($"{UnreadablePartitions} nicht lesbare Partition(en) – verschlüsselt oder fremdes Dateisystem",
                                                       $"{UnreadablePartitions} unreadable partition(s) – encrypted or foreign file system"));
+        if (DataPartitions < 0) parts.Add(Loc.T("Partitionstabelle nicht lesbar", "partition table not readable"));
         return $"{Number}: {(Model.Length > 0 ? Model : Loc.T("Datenträger", "Disk"))} – {Loc.Size(Size)}, {BusName}"
                + (parts.Count > 0 ? " – " + string.Join(", ", parts) : DataPartitions == 0 ? Loc.T(" – leer", " – empty") : "");
     }
@@ -57,11 +70,16 @@ public static unsafe partial class Disks
             if (h.IsInvalid) continue;
             long size = 0;
             if (DeviceIoControl(h, 0x000700A0 /*IOCTL_DISK_GET_DRIVE_GEOMETRY_EX*/, null, 0, geometry, 256, out _, IntPtr.Zero)) size = *(long*)(geometry + 24);
-            var (model, bus, removable) = Describe(h);
-            disks.Add(new DiskInfo(n, size, model, bus, removable, volumes.Where(v => v.DiskNumbers.Contains(n)).ToList(), DataPartitions(h)));
+            var (model, bus, removable, serial) = Describe(h);
+            var (data, layoutId) = Layout(h);
+            disks.Add(new DiskInfo(n, size, model, bus, removable, volumes.Where(v => v.DiskNumbers.Contains(n)).ToList(), data, serial, layoutId));
         }
         return disks;
     }
+
+    /// <summary>Steckt ein zweiter Datenträger mit derselben Erkennung? Dann lässt sich vor dem Löschen nicht sicher sagen,
+    /// welcher gemeint war (außer bei leeren Datenträgern, auf denen nichts verloren gehen kann).</summary>
+    public static bool Ambiguous(DiskInfo d, IEnumerable<DiskInfo> all) => !d.IsBlank && all.Count(x => x.Identity == d.Identity) > 1;
 
     private static readonly Guid GptUnused = Guid.Empty;
     private static readonly Guid GptEsp = new("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
@@ -70,14 +88,21 @@ public static unsafe partial class Disks
 
     /// <summary>Partitionen mit Daten laut Partitionstabelle (DRIVE_LAYOUT_INFORMATION_EX): ohne leere Einträge, erweiterte
     /// Container, EFI, MSR und Wiederherstellung. -1, wenn die Tabelle nicht lesbar ist.</summary>
-    private static int DataPartitions(SafeFileHandle h)
+    private static (int Data, string LayoutId) Layout(SafeFileHandle h)
     {
         var layout = new byte[48 + 144 * 128];
         fixed (byte* l = layout)
         {
-            if (!DeviceIoControl(h, 0x00070050 /*IOCTL_DISK_GET_DRIVE_LAYOUT_EX*/, null, 0, l, (uint)layout.Length, out _, IntPtr.Zero)) return 0;
+            if (!DeviceIoControl(h, 0x00070050 /*IOCTL_DISK_GET_DRIVE_LAYOUT_EX*/, null, 0, l, (uint)layout.Length, out _, IntPtr.Zero)) return (-1, "");
             var style = *(int*)l;
             var count = Math.Min(*(int*)(l + 4), 128);
+            // DRIVE_LAYOUT_INFORMATION_EX @8: GPT { GUID DiskId; … } oder MBR { ULONG Signature; ULONG CheckSum; }
+            var id = style switch
+            {
+                1 => "GPT:" + new Guid(new ReadOnlySpan<byte>(l + 8, 16)).ToString("D"),
+                0 => "MBR:" + (*(uint*)(l + 8)).ToString("X8"),
+                _ => "",
+            };
             var data = 0;
             for (var i = 0; i < count; i++)
             {
@@ -94,23 +119,23 @@ public static unsafe partial class Disks
                     if (type is not (0x00 or 0x05 or 0x0F or 0x85 or 0x27 or 0xEF)) data++;
                 }
             }
-            return data;
+            return (data, id);
         }
     }
 
-    private static (string Model, int Bus, bool Removable) Describe(SafeFileHandle h)
+    private static (string Model, int Bus, bool Removable, string Serial) Describe(SafeFileHandle h)
     {
         var query = stackalloc uint[3] { 0 /*StorageDeviceProperty*/, 0 /*PropertyStandardQuery*/, 0 };
         var buffer = new byte[1024];
         fixed (byte* d = buffer)
         {
-            if (!DeviceIoControl(h, 0x002D1400 /*IOCTL_STORAGE_QUERY_PROPERTY*/, query, 12, d, (uint)buffer.Length, out _, IntPtr.Zero)) return ("", 0, false);
+            if (!DeviceIoControl(h, 0x002D1400 /*IOCTL_STORAGE_QUERY_PROPERTY*/, query, 12, d, (uint)buffer.Length, out _, IntPtr.Zero)) return ("", 0, false, "");
         }
-        // STORAGE_DEVICE_DESCRIPTOR: RemovableMedia @10, VendorIdOffset @12, ProductIdOffset @16, BusType @28
+        // STORAGE_DEVICE_DESCRIPTOR: RemovableMedia @10, VendorIdOffset @12, ProductIdOffset @16, SerialNumberOffset @24, BusType @28
         var vendor = Text(buffer, 12);
         var product = Text(buffer, 16);
         var model = vendor.Length > 0 && !product.StartsWith(vendor, StringComparison.OrdinalIgnoreCase) ? vendor + " " + product : product;
-        return (model, BitConverter.ToInt32(buffer, 28), buffer[10] != 0);
+        return (model, BitConverter.ToInt32(buffer, 28), buffer[10] != 0, Text(buffer, 24));
     }
 
     private static string Text(byte[] buffer, int offsetField)

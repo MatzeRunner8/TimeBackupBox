@@ -195,9 +195,11 @@ internal static class Dialogs
         void Fill()
         {
             list.Items.Clear();
-            foreach (var d in Disks.List())
+            var all = Disks.List();
+            foreach (var d in all)
             {
-                var why = RescueMedia.Unsuitable(d, blocked);
+                var why = Disks.Ambiguous(d, all) ? Loc.T("baugleicher Datenträger steckt ebenfalls – bitte einen abziehen", "an identical disk is attached too – please unplug one")
+                          : RescueMedia.Unsuitable(d, blocked);
                 list.Items.Add(new ListBoxItem
                 {
                     Content = d.Describe() + (why != null ? $"  ({why})" : ""), Tag = d, IsEnabled = why == null,

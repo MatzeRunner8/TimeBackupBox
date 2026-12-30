@@ -47,6 +47,51 @@ public sealed class SystemRestore(string snapshot, string sourceRoot, string tar
 
     public static bool IsSystemBackup(string snapshot) => File.Exists(Path.Combine(snapshot, MetadataWriter.FileName));
 
+    /// <summary>Registry des Systems: ohne sie startet kein Windows.</summary>
+    public const string SystemHive = @"Windows\System32\config\SYSTEM";
+
+    /// <summary>Was eine Sicherung mindestens festhalten muss, damit daraus ein startfähiges Windows wird.</summary>
+    private static readonly (string Path, MetaKind Kind)[] Required =
+    [
+        ("Windows", MetaKind.Directory), (@"Windows\System32", MetaKind.Directory), (@"Windows\System32\config", MetaKind.Directory),
+        (SystemHive, MetaKind.File), (@"Windows\System32\ntoskrnl.exe", MetaKind.File),
+    ];
+
+    /// <summary>Prüft eine Systemsicherung vollständig, bevor irgendetwas gelöscht wird: die Systemdaten lassen sich ganz
+    /// lesen, beschreiben die gewählte Quelle samt Windows, und die Registry im Backup ist eine echte Registry-Datei.
+    /// Wirft eine <see cref="InvalidDataException"/> mit verständlicher Meldung.</summary>
+    public static RestoreSource Validate(string snapshot, string root, CancellationToken ct = default)
+    {
+        var metaFile = new FileInfo(Path.Combine(snapshot, MetadataWriter.FileName));
+        if (!metaFile.Exists) throw new InvalidDataException(Loc.T("Diese Sicherung hat keine Systemdaten.", "This backup has no system data."));
+        var (all, _) = MetadataWriter.Read(metaFile.FullName);
+        ct.ThrowIfCancellationRequested();
+        var prefix = root + "\\";
+        var paths = new Dictionary<string, MetaKind>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in all)
+            if (e.Path.Equals(root, StringComparison.OrdinalIgnoreCase) || e.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                paths.TryAdd(e.Path, e.Kind);
+        if (paths.Count == 0) throw new InvalidDataException(Loc.T($"Im Backup gibt es keine Systemdaten für „{root}“.", $"The backup has no system data for “{root}”."));
+        foreach (var (rel, kind) in Required)
+            if (!paths.TryGetValue(Path.Combine(root, rel), out var k) || k != kind)
+                throw new InvalidDataException(Loc.T($"In den Systemdaten fehlt „{rel}“ – aus dieser Sicherung lässt sich kein Windows wiederherstellen.",
+                                                     $"The system data lacks “{rel}” – no Windows can be restored from this backup."));
+        var hive = new FileInfo(Path.Combine(snapshot, root, SystemHive));
+        if (!hive.Exists || hive.Length < 8192 || !StartsWith(hive.FullName, "regf"u8))
+            throw new InvalidDataException(Loc.T("Die Registry (SYSTEM) in der Sicherung fehlt oder ist beschädigt.", "The registry (SYSTEM) in the backup is missing or damaged."));
+        var kernel = new FileInfo(Path.Combine(snapshot, root, @"Windows\System32\ntoskrnl.exe"));
+        if (!kernel.Exists || kernel.Length == 0)
+            throw new InvalidDataException(Loc.T("Der Windows-Kern (ntoskrnl.exe) fehlt in der Sicherung.", "The Windows kernel (ntoskrnl.exe) is missing from the backup."));
+        return new RestoreSource(snapshot, root, paths.Count, metaFile.Length, metaFile.LastWriteTimeUtc, hive.Length);
+    }
+
+    private static bool StartsWith(string file, ReadOnlySpan<byte> magic)
+    {
+        Span<byte> head = stackalloc byte[magic.Length];
+        using var f = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return f.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length && head.SequenceEqual(magic);
+    }
+
     /// <summary>Gesicherte Quellen einer Systemsicherung – die obersten Ordner, etwa „C“ oder „D“.</summary>
     public static List<string> Roots(string snapshot) =>
         Directory.GetDirectories(snapshot).Select(d => Path.GetFileName(d)).Order(StringComparer.OrdinalIgnoreCase).ToList();
@@ -266,4 +311,61 @@ public sealed class SystemRestore(string snapshot, string sourceRoot, string tar
     }
 
     private static bool IsDiskFull(Exception ex) => (ex.HResult & 0xFFFF) is 0x70 or 0x27;
+}
+
+/// <summary>Eine geprüfte Quelle für die Wiederherstellung (<see cref="SystemRestore.Validate"/>).</summary>
+public sealed record RestoreSource(string Snapshot, string Root, long Entries, long MetaLength, DateTime MetaWritten, long HiveLength)
+{
+    /// <summary>Unmittelbar vor dem Löschen: ist die Sicherung noch erreichbar und unverändert? Sonst der Grund.</summary>
+    public string? Recheck()
+    {
+        try
+        {
+            var meta = new FileInfo(Path.Combine(Snapshot, MetadataWriter.FileName));
+            var hive = new FileInfo(Path.Combine(Snapshot, Root, SystemRestore.SystemHive));
+            if (!meta.Exists || !hive.Exists)
+                return Loc.T("Die gewählte Sicherung ist nicht mehr erreichbar (Laufwerk abgezogen?).", "The chosen backup is no longer reachable (drive removed?).");
+            if (meta.Length != MetaLength || meta.LastWriteTimeUtc != MetaWritten || hive.Length != HiveLength)
+                return Loc.T("Die gewählte Sicherung hat sich seit der Prüfung verändert.", "The chosen backup has changed since it was checked.");
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Loc.T("Die gewählte Sicherung ist nicht mehr lesbar: ", "The chosen backup is no longer readable: ") + ex.Message;
+        }
+    }
+}
+
+/// <summary>Letzte Prüfung vor dem Löschen eines Datenträgers für die Wiederherstellung – ohne Bildschirm, damit sie sich
+/// mit nachgebildeten Datenträgern prüfen lässt: die Quelle ist noch dieselbe geprüfte Sicherung, und unter der Nummer
+/// steckt eindeutig noch derselbe Datenträger, der weiterhin frei ist. Erst dann wird gelöscht.</summary>
+public static class RestoreGate
+{
+    /// <summary>Warum jetzt nicht gelöscht werden darf, sonst null.</summary>
+    /// <param name="now">die Datenträger, wie sie jetzt sind</param>
+    /// <param name="blocked">Datenträger mit Backups, dem Rettungsstick oder dem laufenden Windows</param>
+    /// <param name="sourceDisks">Datenträger, auf denen die Sicherung liegt</param>
+    public static string? Problem(RestoreSource source, DiskInfo chosen, IReadOnlyList<DiskInfo> now, IReadOnlyCollection<int> blocked, IReadOnlyCollection<int> sourceDisks)
+    {
+        if (source.Recheck() is { } gone) return gone;
+        var current = now.Where(d => d.Number == chosen.Number).ToList();
+        if (current.Count != 1 || current[0].Identity != chosen.Identity)
+            return Loc.T("Die Datenträger haben sich geändert (eingesteckt oder abgezogen?).", "The disks have changed (plugged in or removed?).");
+        if (Disks.Ambiguous(current[0], now))
+            return Loc.T("Der Datenträger ist nicht eindeutig zu erkennen (ein baugleicher steckt ebenfalls).", "The disk cannot be identified uniquely (an identical one is attached too).");
+        if (current[0].DataPartitions < 0)
+            return Loc.T("Die Partitionstabelle des Datenträgers ist nicht lesbar.", "The disk's partition table cannot be read.");
+        if (blocked.Contains(chosen.Number) || sourceDisks.Contains(chosen.Number))
+            return Loc.T("Auf dem Datenträger liegen Backups.", "The disk holds backups.");
+        return null;
+    }
+
+    /// <summary>Löscht (über <paramref name="wipe"/>) nur, wenn <see cref="Problem"/> nichts findet; sonst eine Ausnahme.</summary>
+    public static T Wipe<T>(RestoreSource source, DiskInfo chosen, Func<IReadOnlyList<DiskInfo>> listDisks, IReadOnlyCollection<int> blocked,
+                            IReadOnlyCollection<int> sourceDisks, Func<DiskInfo, T> wipe)
+    {
+        if (Problem(source, chosen, listDisks(), blocked, sourceDisks) is { } why)
+            throw new InvalidOperationException(why + Loc.T(" Zur Sicherheit wurde nichts gelöscht.", " For safety nothing was erased."));
+        return wipe(chosen);
+    }
 }

@@ -25,12 +25,15 @@ internal static class EngineHost
             return 3;
         }
         Log.Write($"— TimeBackupBox {App.Version} (Build {App.Build}) — " + Loc.T("Systemsicherung als ", "system backup as ") + Environment.UserName);
-        EnableWinReAfterRestore();
         try
         {
             var vss = new VssSnapshotProvider(Path.Combine(engineDir, SystemRunner.SnapshotRegistry));
-            vss.CleanupLeftovers();
-            var result = SystemRunner.Run(settingsDir, vss);
+            // Die Vorarbeiten können dauern (reagentc bis zu zweimal 2 Minuten): erst melden, dann arbeiten.
+            var result = SystemRunner.Run(settingsDir, vss, beforeBackup: () =>
+            {
+                EnableWinReAfterRestore();
+                vss.CleanupLeftovers();
+            });
             return result.Success ? 0 : result.Cancelled ? 2 : 1;
         }
         catch (Exception ex)

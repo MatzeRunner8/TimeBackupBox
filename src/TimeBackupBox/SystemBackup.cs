@@ -14,12 +14,14 @@ internal static class SystemBackup
     public static string DataDir => Paths.SystemDataDir;
     public static string LogPath => Path.Combine(SystemRunner.EngineDir(DataDir), "log.txt");
 
-    /// <summary>Ist die Aufgabe eingerichtet (also TimeBackupBox installiert)?</summary>
-    public static bool Available => _available ??= Schtasks($"/Query /TN \"{TaskName}\"") == 0;
+    /// <summary>Ist die Aufgabe eingerichtet (also TimeBackupBox installiert)? In der Entwickler-Instanz nie (außer mit
+    /// TIMEBACKUPBOX_DEV_SYSTEM=1): sie soll weder den installierten Dienst starten noch seine Einstellungen schreiben.</summary>
+    public static bool Available => _available ??= Paths.SystemFunctionsAllowed && Schtasks($"/Query /TN \"{TaskName}\"") == 0;
 
     /// <summary>Startet einen Lauf; false, wenn die Aufgabe sich nicht starten ließ.</summary>
     public static bool Start()
     {
+        if (!Available) return false;
         try { File.Delete(SystemRunner.StopPath(DataDir)); } catch { }
         return Schtasks($"/Run /TN \"{TaskName}\"") == 0;
     }

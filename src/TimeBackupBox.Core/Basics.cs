@@ -75,6 +75,15 @@ public static class Paths
     public static string? DevDir => Environment.GetEnvironmentVariable(DevVariable) is { Length: > 0 } v ? Path.GetFullPath(v) : null;
     public static bool IsDev => Override == null && DevDir != null;
 
+    private const string DevSystemVariable = "TIMEBACKUPBOX_DEV_SYSTEM";
+
+    /// <summary>Darf diese Instanz die installierte Systemsicherung (Aufgabe, Einstellungen in %ProgramData%) anfassen?
+    /// Die Entwickler-Instanz nicht – sonst startete sie womöglich den echten Dienst mit den echten Einstellungen –, außer
+    /// ausdrücklich mit TIMEBACKUPBOX_DEV_SYSTEM=1.</summary>
+    public static bool SystemFunctionsAllowed => SystemAllowed(IsDev, Environment.GetEnvironmentVariable(DevSystemVariable));
+
+    public static bool SystemAllowed(bool isDev, string? devSystem) => !isDev || devSystem == "1";
+
     private static string RoamingDir(string name) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), name);
 
     /// <summary>%ProgramData%\TimeBackupBox: Einstellungen, Status und Protokoll der Systemsicherung (vom Installer mit
@@ -179,6 +188,9 @@ public readonly record struct DirEntry(string Name, long FileId, long Size, long
 {
     public bool IsDirectory => (Attributes & FileAttributes.Directory) != 0;
 
+    /// <summary>Letzte Änderung laut Ordnerauflistung (wie <see cref="FileSystemInfo.LastWriteTimeUtc"/> einer Auflistung).</summary>
+    public DateTime LastWriteTimeUtc { get; init; }
+
     /// <summary>Die Ordnerauflistung kennt den echten Platzbedarf nicht: bei WOF-komprimierten Dateien meldet sie 0 belegt,
     /// bei NTFS-komprimierten und Sparse-Dateien weicht er von der Größe ab. Dann muss die Datei selbst gefragt werden.</summary>
     public bool NeedsStoredSizeQuery => Size > 0 && (Allocated == 0 || (Attributes & (FileAttributes.Compressed | FileAttributes.SparseFile)) != 0);
@@ -250,6 +262,45 @@ public static unsafe partial class FileOps
         };
     }
 
+    /// <summary>Liest eine kleine Textdatei, ohne einer Verknüpfung zu folgen. Null, wenn sie fehlt, nicht lesbar ist, ein
+    /// Verknüpfungspunkt oder Ordner ist, weitere Hardlinks hat oder größer als <paramref name="maxBytes"/> ist – für Dateien,
+    /// die ein Dienst mit Systemrechten an einem Ort liest, an dem auch Benutzer schreiben dürfen.</summary>
+    public static string? ReadPlainFile(string path, int maxBytes)
+    {
+        // Niemand darf währenddessen hineinschreiben (sie könnte nach der Größenprüfung wachsen); Ersetzen per Umbenennen geht.
+        using var h = CreateFileW(Long(path), 0x80000000 /*GENERIC_READ*/, 5 /*lesen, löschen*/, IntPtr.Zero, OpenExisting, FlagOpenReparsePoint, IntPtr.Zero);
+        if (h.IsInvalid || !GetFileInformationByHandle(h, out var info)) return null;
+        if ((info.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || info.Links != 1 || info.Size > maxBytes) return null;
+        var buffer = new byte[maxBytes + 1];
+        using var stream = new FileStream(h, FileAccess.Read);
+        var read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+        if (read > maxBytes) return null;
+        using var reader = new StreamReader(new MemoryStream(buffer, 0, read));
+        return reader.ReadToEnd();
+    }
+
+    /// <summary>Schreibt eine kleine Textdatei neu, ohne einer Verknüpfung zu folgen: erst unter einem zufälligen neuen Namen
+    /// daneben (mit den gewünschten Attributen), dann per Umbenennen an ihren Platz. Liegt dort eine Verknüpfung, wird sie
+    /// ersetzt – ihr Ziel bleibt unberührt.</summary>
+    public static void ReplacePlainFile(string path, IEnumerable<string> lines, FileAttributes attributes)
+    {
+        var temp = path + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                using (var writer = new StreamWriter(stream, leaveOpen: true))
+                    foreach (var line in lines) writer.WriteLine(line);
+                File.SetAttributes(stream.SafeFileHandle, attributes);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) { File.SetAttributes(temp, FileAttributes.Normal); File.Delete(temp); } } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     /// <summary>Anzahl der Hardlinks einer Datei (1 = ihr Inhalt gehört nur ihr), 0 bei Fehler.</summary>
     public static uint LinkCount(string path)
     {
@@ -288,7 +339,8 @@ public static unsafe partial class FileOps
                     {
                         var shortLength = *(e + 68); // ShortNameLength (Bytes) @68, ShortName @70
                         list.Add(new DirEntry(name, *(long*)(e + 96), *(long*)(e + 40), *(long*)(e + 48), (FileAttributes)(*(uint*)(e + 56)),
-                                              shortLength > 0 ? new string((char*)(e + 70), 0, shortLength / 2) : null));
+                                              shortLength > 0 ? new string((char*)(e + 70), 0, shortLength / 2) : null)
+                                 { LastWriteTimeUtc = DateTime.FromFileTimeUtc(Math.Max(0, *(long*)(e + 24))) }); // LastWriteTime @24
                     }
                     var next = *(uint*)e;
                     if (next == 0) break;
@@ -301,7 +353,52 @@ public static unsafe partial class FileOps
         return list;
     }
 
-    /// <summary>Freier Platz für den Aufrufer auf dem Laufwerk, das <paramref name="path"/> enthält.</summary>
+    /// <summary>Alle Namen (Hardlinks) einer Datei, jeweils relativ zur Wurzel ihres Volumes („\Ordner\Datei“);
+    /// null, wenn das Dateisystem das nicht beantwortet (etwa eine Netzwerkfreigabe).</summary>
+    public static List<string>? LinkNames(string path)
+    {
+        var names = new List<string>();
+        const int size = 32768;
+        var buffer = new char[size];
+        fixed (char* p = buffer)
+        {
+            var length = (uint)size;
+            var h = FindFirstFileNameW(Long(path), 0, ref length, p);
+            if (h == -1) return null;
+            try
+            {
+                while (true)
+                {
+                    names.Add(new string(p)); // nullterminiert
+                    length = size;
+                    if (!FindNextFileNameW(h, ref length, p)) break; // ERROR_HANDLE_EOF: alle Namen gelesen
+                }
+            }
+            finally { FindClose(h); }
+        }
+        return names;
+    }
+
+    /// <summary>Namen der alternativen Datenströme einer Datei („:Zone.Identifier:$DATA“), ohne den Hauptstrom.</summary>
+    public static List<string> StreamNames(string path)
+    {
+        var names = new List<string>();
+        var data = stackalloc byte[8 + 2 * (260 + 36)]; // WIN32_FIND_STREAM_DATA { LARGE_INTEGER StreamSize; WCHAR cStreamName[MAX_PATH + 36]; }
+        var h = FindFirstStreamW(Long(path), 0 /*FindStreamInfoStandard*/, data, 0);
+        if (h == -1) return names;
+        try
+        {
+            do
+            {
+                var name = new string((char*)(data + 8));
+                if (!name.Equals("::$DATA", StringComparison.OrdinalIgnoreCase)) names.Add(name);
+            }
+            while (FindNextStreamW(h, data));
+        }
+        finally { FindClose(h); }
+        return names;
+    }
+
     // ---------- Systemdaten (für die Systemsicherung) ----------
 
     /// <summary>Was eine Datei oder ein Ordner über die Daten hinaus ausmacht.</summary>
@@ -485,6 +582,23 @@ public static unsafe partial class FileOps
         return (new string(name).TrimEnd('\0'), rel);
     }
 
+    /// <summary>Schreibt alles, was Windows für das Volume von <paramref name="path"/> noch im Speicher hält, auf den
+    /// Datenträger (FlushFileBuffers auf das Volume; braucht Adminrechte). true, wenn das geklappt hat.</summary>
+    public static bool FlushVolume(string path)
+    {
+        try
+        {
+            if (VolumeOf(path) is not { } v) return false;
+            using var h = CreateFileW(v.Volume.TrimEnd('\\'), 0xC0000000 /*GENERIC_READ | GENERIC_WRITE*/, 3 /*lesen, schreiben*/, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            return !h.IsInvalid && FlushFileBuffers(h);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FlushFileBuffers(SafeFileHandle file);
+
     /// <summary>Aktueller Einhängepunkt (z. B. „F:\“) einer Volume-Kennung, oder null wenn das Laufwerk fehlt.</summary>
     public static string? MountPointOf(string volume)
     {
@@ -581,6 +695,24 @@ public static unsafe partial class FileOps
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AdjustTokenPrivileges(SafeAccessTokenHandle token, [MarshalAs(UnmanagedType.Bool)] bool disableAll, ref TokenPrivilege state, uint length, IntPtr previous, IntPtr returnLength);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "FindFirstFileNameW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint FindFirstFileNameW(string fileName, uint flags, ref uint length, char* linkName);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "FindNextFileNameW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FindNextFileNameW(nint handle, ref uint length, char* linkName);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "FindFirstStreamW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint FindFirstStreamW(string fileName, int infoLevel, byte* data, uint flags);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "FindNextStreamW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FindNextStreamW(nint handle, byte* data);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FindClose(nint handle);
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetVolumePathNameW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

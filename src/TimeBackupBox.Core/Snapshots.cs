@@ -1,4 +1,8 @@
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.AccessControl;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace TimeBackupBox.Core;
 
@@ -23,6 +27,10 @@ public sealed partial class VssSnapshotProvider(string registryFile) : ISnapshot
 {
     public IVolumeSnapshot Create(string volumeRoot)
     {
+        // Ohne Writer schreibt auch niemand die Registry vorher weg – das übernimmt dieser Schritt.
+        var (flushed, failed) = RegistryHives.Flush();
+        Log.Write(Loc.T($"Registry vor der Schattenkopie auf die Platte geschrieben: {flushed} Hives" + (failed.Count > 0 ? $", nicht: {string.Join(", ", failed)}" : ""),
+                        $"Registry written to disk before the shadow copy: {flushed} hives" + (failed.Count > 0 ? $", not: {string.Join(", ", failed)}" : "")));
         dynamic services = Connect();
         dynamic shadowClass = services.Get("Win32_ShadowCopy");
         dynamic input = shadowClass.Methods_.Item("Create").InParameters.SpawnInstance_();
@@ -90,12 +98,32 @@ public sealed partial class VssSnapshotProvider(string registryFile) : ISnapshot
     [LibraryImport("kernel32.dll", EntryPoint = "QueryDosDeviceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial int QueryDosDeviceW(string name, [Out] char[] target, int max);
 
+    /// <summary>Entfernt eine Schattenkopie; true, wenn sie danach sicher fort ist (gelöscht oder schon nicht mehr da),
+    /// false oder eine Ausnahme, wenn das offen ist. Für Tests ersetzbar.</summary>
+    public Func<string, bool> Remover { get; init; } = RemoveShadow;
+
+    private static bool RemoveShadow(string id)
+    {
+        dynamic services = Connect();
+        try { services.Get($"Win32_ShadowCopy.ID='{id}'").Delete_(); }
+        catch (COMException ex) when ((uint)ex.HResult == 0x80041002) { } // WBEM_E_NOT_FOUND: gibt es nicht (mehr)
+        return true;
+    }
+
+    /// <summary>Die Kennung bleibt vermerkt, bis die Schattenkopie nachweislich entfernt ist – sonst bliebe eine nach einem
+    /// vorübergehenden Fehler für immer im Schattenkopie-Speicher liegen. Der nächste Lauf versucht es erneut.</summary>
     private void Delete(string id)
     {
         try { Unexpose(id); } catch { }
-        try { ((dynamic)Connect()).Get($"Win32_ShadowCopy.ID='{id}'").Delete_(); }
-        catch (Exception ex) { Log.Write(Loc.T($"Schattenkopie {id} nicht entfernt: {ex.Message}", $"Shadow copy {id} not removed: {ex.Message}")); }
-        Remember(id, add: false);
+        bool gone;
+        try { gone = Remover(id); }
+        catch (Exception ex)
+        {
+            Log.Write(Loc.T($"Schattenkopie {id} nicht entfernt: {ex.Message}", $"Shadow copy {id} not removed: {ex.Message}"));
+            gone = false;
+        }
+        if (gone) Remember(id, add: false);
+        else Log.Write(Loc.T($"Schattenkopie {id} bleibt vermerkt und wird beim nächsten Lauf erneut entfernt.", $"Shadow copy {id} stays recorded and will be removed again on the next run."));
     }
 
     private void Remember(string id, bool add)
@@ -140,4 +168,75 @@ public sealed partial class VssSnapshotProvider(string registryFile) : ISnapshot
             owner.Delete(id);
         }
     }
+}
+
+/// <summary>Die geladenen Registry-Hives. Windows schreibt sie, ohne Größe oder Änderungszeit ihrer Dateien anzupassen
+/// (die Logs sind vorab angelegt und behalten ihr Datum), und Änderungen erst nach und nach.</summary>
+public static partial class RegistryHives
+{
+    /// <summary>Name (\REGISTRY\…) und Datei (\Device\…, leer bei Hives nur im Speicher) jedes geladenen Hives.</summary>
+    private static List<(string Name, string File)> Loaded()
+    {
+        List<(string Name, string File)> hives = [];
+        try
+        {
+            using var list = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\hivelist");
+            // Die Werte enthalten oft ein weiteres Nullzeichen, das .NET nicht abschneidet.
+            foreach (var name in list?.GetValueNames() ?? []) hives.Add((name, (list!.GetValue(name) as string ?? "").Split('\0')[0]));
+        }
+        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException) { }
+        return hives;
+    }
+
+    /// <summary>Die Dateien der geladenen Hives, mit Laufwerksbuchstaben (z. B. C:\Windows\System32\config\SOFTWARE).</summary>
+    public static List<string> Files()
+    {
+        var devices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var buffer = new char[1024];
+        for (var c = 'A'; c <= 'Z'; c++)
+            if (QueryDosDeviceW($"{c}:", buffer, buffer.Length) > 0)
+                devices.TryAdd(new string(buffer, 0, Math.Max(0, Array.IndexOf(buffer, '\0'))), $"{c}:");
+        var files = new List<string>();
+        foreach (var (_, file) in Loaded())
+        {
+            // \Device\HarddiskVolume3\Windows\System32\config\SOFTWARE → C:\Windows\System32\config\SOFTWARE
+            var cut = file.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase) ? file.IndexOf('\\', @"\Device\".Length) : -1;
+            if (cut > 0 && devices.TryGetValue(file[..cut], out var letter)) files.Add(letter + file[cut..]);
+        }
+        return files;
+    }
+
+    /// <summary>Schreibt alle geladenen Hives auf die Platte (in ihre Transaktions-Logs, die Windows beim Laden einspielt).
+    /// Die Schattenkopie entsteht ohne VSS-Writer, also auch ohne den Registry-Writer, der das sonst übernimmt: ohne diesen
+    /// Schritt fehlte in einer Systemsicherung, was kurz davor eingetragen wurde – etwa ein gerade installiertes Programm,
+    /// dessen Dateien sehr wohl gesichert sind. (SAM schreibt der Kontendienst selbst; dort verweigert Windows das.)</summary>
+    /// <returns>Anzahl geschriebener Hives und die, bei denen es nicht ging (Schlüsselname)</returns>
+    public static (int Flushed, List<string> Failed) Flush()
+    {
+        const string machine = @"\REGISTRY\MACHINE\", user = @"\REGISTRY\USER\";
+        var failed = new List<string>();
+        var flushed = 0;
+        foreach (var (name, file) in Loaded())
+        {
+            if (file.Length == 0) continue; // nur im Speicher (HARDWARE): nichts zu schreiben
+            var (root, sub) = name.StartsWith(machine, StringComparison.OrdinalIgnoreCase) ? (Registry.LocalMachine, name[machine.Length..])
+                : name.StartsWith(user, StringComparison.OrdinalIgnoreCase) ? (Registry.Users, name[user.Length..]) : ((RegistryKey?)null, "");
+            if (root == null || sub.Length == 0) continue; // App-Hives (\REGISTRY\A\…) sind über HKLM/HKU nicht erreichbar
+            try
+            {
+                using var key = root.OpenSubKey(sub, RegistryRights.QueryValues);
+                // RegistryKey.Flush schreibt nur, wenn über genau dieses Objekt etwas geändert wurde – darum direkt.
+                if (key != null && RegFlushKey(key.Handle) == 0) flushed++;
+                else failed.Add(sub);
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException) { failed.Add(sub); }
+        }
+        return (flushed, failed);
+    }
+
+    [LibraryImport("advapi32.dll")]
+    private static partial int RegFlushKey(SafeRegistryHandle key);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryDosDeviceW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int QueryDosDeviceW(string name, [Out] char[] target, int max);
 }

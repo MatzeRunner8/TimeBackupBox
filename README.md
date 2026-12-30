@@ -29,7 +29,10 @@ Deutsch: [README.de.md](README.de.md)
 - Optional BitLocker encryption of the backup drive (Windows' own wizard)
 - German and English (follows Windows), light and dark appearance
 - **System backup (alpha):** the whole C: drive from a VSS shadow copy, including open files, permissions, links and
-  short names, run by a system service – the basis for restoring the complete PC
+  short names, run by a system service – the basis for restoring the complete PC. The shadow copy is made without the VSS
+  writers (`ClientAccessible` context), so it is crash-consistent (like a power cut at that moment), not
+  application-consistent; back up databases that need guaranteed consistency with their own tools as well. The registry
+  is written to disk first (as the registry writer would), so changes made just before the backup are included
 - **Rescue drive (alpha):** a USB stick based on the PC's own Windows Recovery Environment that restores a system backup
   onto an empty or new disk and makes it bootable again
 
@@ -41,13 +44,24 @@ Deutsch: [README.de.md](README.de.md)
 
 - Store: `<drive>\TimeBackupBox.backupdb\<computer>\yyyy-MM-dd-HHmmss\C\Users\…` – each backup is a full folder tree.
 - Unchanged files (same size and modification time as in the previous backup) are carried over as hard links, so only
-  changes take space. On exFAT/FAT32 every backup is a full copy.
+  changes take space. Size and time come from the file itself, not from the folder listing, which NTFS updates for open
+  files (databases, Outlook, virtual disks) only when they are closed. Windows changes registry files without changing
+  their size or time, so hives (recognized by their `.LOG1`/`.LOG2`, loaded or not), their logs and the transaction logs
+  (`.blf`, `.regtrans-ms`) are always compared by content. On exFAT/FAT32 every backup is a full copy. The option "Compare contents thoroughly" reads both
+  versions and also finds changes that size and time do not reveal (takes longer).
+- Whatever cannot be read right now – open or locked files, folders without access, a source that is not connected – goes
+  into the new backup in its last backed-up version, marked as an older version with its date; the gap is still reported.
+  So the last usable copy does not disappear when older backups are thinned out.
+- If the clock is behind the newest backup (end of daylight saving time, wrong clock), new backups are sorted after it
+  and nothing is thinned by age until the clock catches up.
 - Backed-up files are read-only: editing one would change every backup that shares it.
 - The system backup stores what a folder tree cannot carry in a sidecar file per backup (`system.tbbmeta`): security
   descriptors with owner and auditing, attributes, reparse data of junctions/symlinks/app aliases and 8.3 short names.
 - Restoring a system backup partitions the target disk like Windows Setup (UEFI: EFI, MSR, Windows), writes everything
   back – data, hard-link groups, links, then times, attributes and permissions bit for bit – points `C:` at the new
-  partition and runs `bcdboot`.
+  partition and runs `bcdboot`. The new Windows partition keeps the original partition ID when no other attached disk
+  carries it (also when restoring onto the same disk). Only after every written volume has been flushed to the disk
+  does the wizard report "done", so switching off right afterwards loses nothing.
 
 ## Installing
 

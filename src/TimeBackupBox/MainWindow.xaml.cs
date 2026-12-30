@@ -107,6 +107,7 @@ public partial class MainWindow : Window
         FrequencyBox.SelectedIndex = (int)st.Frequency;
         CompressionBox.SelectedIndex = (int)st.Compression;
         BatteryBox.IsChecked = st.BackupOnBattery;
+        CompareBox.IsChecked = st.CompareContent;
         LimitBox.IsChecked = st.DiskLimitGB > 0;
         LimitText.Text = st.DiskLimitGB > 0 ? st.DiskLimitGB.ToString() : "500";
         AutostartBox.IsChecked = st.StartWithWindows;
@@ -163,7 +164,8 @@ public partial class MainWindow : Window
             }
             var next = st.NextBackup(DateTime.Now);
             NextText.Text = Loc.T("Nächstes Backup: ", "Next backup: ") + (st.Frequency == Frequency.Manual ? Loc.T("manuell", "manually")
-                : st.Paused ? Loc.T("pausiert", "paused") : next is { } n ? (n <= DateTime.Now.AddMinutes(1) ? Loc.T("in Kürze", "soon") : Loc.Date(n)) : "–");
+                : st.Paused ? Loc.T("pausiert", "paused") : next is { } n ? (n <= DateTime.Now.AddMinutes(1) ? Loc.T("in Kürze", "soon") : Loc.Date(n)) : "–")
+                + (st.SkipAfterStop && st.SkipUntil > DateTime.Now ? Loc.T(" (pausiert nach Stopp)", " (paused after stop)") : "");
             // Immer sichtbar (wie „Letztes Backup“): sonst schöbe die nach dem ersten Backup neu erscheinende Zeile alles darunter.
             OldestText.Text = Loc.T("Ältestes Backup: ", "Oldest backup: ") + (_oldest is { } o ? Loc.Date(o) : Loc.T("keins", "none"));
             LatestText.Text = Loc.T("Letztes Backup: ", "Latest backup: ") + (st.LastSuccess is { } l ? Loc.Date(l) : Loc.T("keins", "none"));
@@ -318,6 +320,12 @@ public partial class MainWindow : Window
                     App.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         }
         catch { }
+        // Die Rettung und der Löschschutz für Sticks finden Ablagen nur bis drei Ebenen tief – oder wenn sie in der Wurzel
+        // des Laufwerks eingetragen sind.
+        if (!path.StartsWith(@"\\") && !RescueMedia.Findable(path) && !RescueMedia.Register(path) &&
+            Dialogs.Show(this, Loc.T("Dieser Ordner liegt so tief, dass die Rettung (und der Schutz beim Erstellen eines Rettungssticks) die Backups darin nicht von selbst finden, und er ließ sich auf dem Laufwerk nicht eintragen.\n\nBesser einen Ordner höchstens drei Ebenen unter der Laufwerkswurzel wählen. Trotzdem verwenden?",
+                                        "This folder is so deep that the rescue (and the protection when creating a rescue drive) will not find the backups in it by themselves, and it could not be registered on the drive.\n\nA folder at most three levels below the drive root is better. Use it anyway?"),
+                App.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         _s.SetDestination(path);
         RefreshCrypt();
         Refresh();
@@ -389,7 +397,7 @@ public partial class MainWindow : Window
         System.Diagnostics.Process? p;
         try
         {
-            p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(RescueExe, $"--make-stick {disk} --expect-size {chosen.Size} --lang {(Loc.German ? "de" : "en")}")
+            p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(RescueExe, $"--make-stick {disk} --expect-id {chosen.IdentityKey} --expect-size {chosen.Size} --lang {(Loc.German ? "de" : "en")}")
             {
                 UseShellExecute = true, Verb = "runas",
             });
@@ -450,6 +458,12 @@ public partial class MainWindow : Window
             Dialogs.Show(this, Loc.T("Mindestens ein Ordner muss gesichert werden.", "At least one folder must be backed up."), App.Title);
             return;
         }
+        // Systemsicherung: das Windows-Laufwerk bleibt immer dabei, sonst entstünde ein Backup ohne Windows.
+        if (_s.SystemMode && SystemRunner.SourceProblem(_s.Settings.Sources.Where(x => x != f), _s.Settings.Exclusions) is { } problem)
+        {
+            Dialogs.Show(this, problem, App.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         _s.Settings.Sources.Remove(f);
         _s.SaveSelection();
         LoadOptions();
@@ -457,6 +471,11 @@ public partial class MainWindow : Window
 
     private void AddExclusion(string e)
     {
+        if (_s.SystemMode && SystemRunner.SourceProblem(_s.Settings.Sources, [.. _s.Settings.Exclusions, e]) is { } problem)
+        {
+            Dialogs.Show(this, problem, App.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         if (!_s.Settings.Exclusions.Contains(e, StringComparer.OrdinalIgnoreCase)) _s.Settings.Exclusions.Add(e);
         _s.SaveSelection();
         LoadOptions();
@@ -496,8 +515,19 @@ public partial class MainWindow : Window
         if (FrequencyBox.SelectedIndex >= 0) st.Frequency = (Frequency)FrequencyBox.SelectedIndex;
         if (CompressionBox.SelectedIndex >= 0) st.Compression = (Compression)CompressionBox.SelectedIndex;
         st.BackupOnBattery = BatteryBox.IsChecked == true;
-        st.DiskLimitGB = LimitBox.IsChecked == true && int.TryParse(LimitText.Text.Trim(), out var gb) && gb > 0 ? gb : 0;
-        if (LimitBox.IsChecked == true && st.DiskLimitGB == 0) LimitText.Text = "500";
+        st.CompareContent = CompareBox.IsChecked == true;
+        // Was das Feld zeigt, wird auch gespeichert: eine ungültige Eingabe (leer, 0, Text) wird durch den bisherigen Wert
+        // (sonst 500) ersetzt – nie stillschweigend durch „ohne Limit“.
+        if (LimitBox.IsChecked == true)
+        {
+            if (!(int.TryParse(LimitText.Text.Trim(), out var gb) && gb is > 0 and <= 1_000_000))
+            {
+                gb = st.DiskLimitGB > 0 ? st.DiskLimitGB : 500;
+                LimitText.Text = gb.ToString();
+            }
+            st.DiskLimitGB = gb;
+        }
+        else st.DiskLimitGB = 0;
         if (st.StartWithWindows != (AutostartBox.IsChecked == true))
         {
             st.StartWithWindows = AutostartBox.IsChecked == true;

@@ -199,6 +199,8 @@ public partial class BrowserWindow : Window
     private IEnumerable<string> Roots()
     {
         var list = App.Service.Settings.Sources.ToList();
+        // Die Quellen des gewählten Backups immer – auch eine, die in den jüngsten Backups nicht mehr vorkommt.
+        if (_current?.Info is { } current) list.AddRange(current.Sources);
         foreach (var s in _store.List().AsEnumerable().Reverse().Take(10))
             if (s.Info is { } i) list.AddRange(i.Sources);
         return list.Distinct(StringComparer.OrdinalIgnoreCase);
@@ -287,12 +289,24 @@ public partial class BrowserWindow : Window
     private static bool IsUnder(string path, string root) =>
         path.Equals(root, StringComparison.OrdinalIgnoreCase) || path.StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
 
+    private (Snapshot? For, BackupInfo? Info) _infoCache;
+
+    /// <summary>Angaben zum gewählten Backup (einmal je Backup gelesen).</summary>
+    private BackupInfo? CurrentInfo()
+    {
+        if (_current == null) return null;
+        if (_infoCache.For != _current) _infoCache = (_current, _current.Info);
+        return _infoCache.Info;
+    }
+
     private void UpdateStatus()
     {
         var items = (FileList.ItemsSource as IEnumerable<Entry>)?.ToList() ?? [];
         var sel = FileList.SelectedItems.Count;
         StatusText.Text = (sel > 0 ? Loc.T($"{sel} von {items.Count} ausgewählt", $"{sel} of {items.Count} selected") : Loc.T($"{items.Count} Objekte", $"{items.Count} items"))
-                          + (_current == null ? Loc.T(" · Jetzt (Festplatte)", " · Now (disk)") : " · " + Loc.BackupOf(_current.Date));
+                          + (_current == null ? Loc.T(" · Jetzt (Festplatte)", " · Now (disk)") : " · " + Loc.BackupOf(_current.Date))
+                          // Nicht lesbare Dateien stehen in diesem Backup in ihrer zuletzt gesicherten Fassung.
+                          + (CurrentInfo() is { FilesCarried: > 0 } ci ? Loc.T($" · {ci.FilesCarried:N0} ältere Fassungen übernommen (nicht lesbar)", $" · {ci.FilesCarried:N0} older versions carried over (not readable)") : "");
         RestoreButton.IsEnabled = _current != null && sel > 0;
         MenuRestore.IsEnabled = MenuRestoreTo.IsEnabled = _current != null && sel > 0;
     }
@@ -457,10 +471,15 @@ public partial class BrowserWindow : Window
         // Erst alle Rückfragen stellen, dann im Hintergrund kopieren.
         var jobs = new List<(string From, string To, Conflict Choice)>();
         Conflict? forAll = null;
-        foreach (var en in entries)
+        // Zielpfade vorab verteilen: zwei Treffer gleichen Namens (A\Bericht.txt, B\Bericht.txt) bekommen eigene Namen.
+        var targets = Restore.DistinctTargets(entries.Select(en =>
+            (targetFolder != null ? System.IO.Path.Combine(targetFolder, System.IO.Path.GetFileName(en.Real)) : en.Original, en.IsDir)).ToList());
+        for (var k = 0; k < entries.Count; k++)
         {
-            var to = targetFolder != null ? System.IO.Path.Combine(targetFolder, System.IO.Path.GetFileName(en.Real)) : en.Original;
-            var choice = Conflict.Replace;
+            var en = entries[k];
+            var to = targets[k];
+            // Ohne Rückfrage wird nie ersetzt: was jetzt frei ist und beim Kopieren belegt ist, bekommt einen eigenen Namen.
+            var choice = Conflict.KeepBoth;
             if (File.Exists(to) || Directory.Exists(to))
             {
                 if (forAll is { } fa) choice = fa;

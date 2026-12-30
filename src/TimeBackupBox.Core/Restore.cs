@@ -8,11 +8,12 @@ public static class Restore
     /// <summary>Lage eines Originalpfads in einem Backup.</summary>
     public static string InSnapshot(Snapshot s, string original) => Path.Combine(s.Path, BackupStore.MapSource(original));
 
-    /// <summary>„Bericht.docx“ → „Bericht (wiederhergestellt).docx“, bei Bedarf mit Zähler.</summary>
-    public static string UniqueName(string path)
+    /// <summary>„Bericht.docx“ → „Bericht (wiederhergestellt).docx“, bei Bedarf mit Zähler. Namen in
+    /// <paramref name="reserved"/> sind schon für andere Einträge desselben Vorgangs vorgesehen und gelten als belegt.</summary>
+    public static string UniqueName(string path, ISet<string>? reserved = null, bool? isDirectory = null)
     {
         var dir = Path.GetDirectoryName(path)!;
-        var isDir = Directory.Exists(path);
+        var isDir = isDirectory ?? Directory.Exists(path);
         var stem = isDir ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path);
         var ext = isDir ? "" : Path.GetExtension(path);
         var tag = Loc.T("wiederhergestellt", "restored");
@@ -20,8 +21,25 @@ public static class Restore
         {
             var name = i == 1 ? $"{stem} ({tag}){ext}" : $"{stem} ({tag} {i}){ext}";
             var candidate = Path.Combine(dir, name);
-            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            if (!File.Exists(candidate) && !Directory.Exists(candidate) && reserved?.Contains(candidate) != true) return candidate;
         }
+    }
+
+    /// <summary>Zielpfade für mehrere Einträge, die zusammen wiederhergestellt werden: landen zwei auf demselben Pfad (etwa
+    /// zwei Suchtreffer „A\Bericht.txt“ und „B\Bericht.txt“ in einem Ordner), bekommt der spätere einen eigenen Namen,
+    /// statt den früheren still zu ersetzen.</summary>
+    public static List<string> DistinctTargets(IReadOnlyList<(string Target, bool IsDirectory)> wanted)
+    {
+        var planned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>(wanted.Count);
+        foreach (var (target, isDir) in wanted)
+        {
+            var t = Path.GetFullPath(target);
+            if (planned.Contains(t)) t = UniqueName(t, planned, isDir);
+            planned.Add(t);
+            result.Add(t);
+        }
+        return result;
     }
 
     /// <summary>Kopiert eine Datei oder einen Ordner aus einem Backup an <paramref name="target"/>.
@@ -73,10 +91,20 @@ public static class Restore
         else File.Move(from, to);
     }
 
+    /// <summary>Entfernt einen Eintrag. Ist er eine Verknüpfung (Junction, Symlink), verschwindet nur der Verweis, nie
+    /// das, worauf er zeigt.</summary>
     private static void Remove(string p)
     {
-        if (Directory.Exists(p)) BackupStore.DeleteTree(p);
-        else if (File.Exists(p)) FileOps.DeleteFile(p);
+        if (!File.Exists(p) && !Directory.Exists(p)) return;
+        var a = File.GetAttributes(p);
+        if ((a & FileAttributes.ReparsePoint) != 0)
+        {
+            if ((a & FileAttributes.Directory) != 0) Directory.Delete(p, false);
+            else File.Delete(p);
+            return;
+        }
+        if ((a & FileAttributes.Directory) != 0) BackupStore.DeleteTree(p);
+        else FileOps.DeleteFile(p);
     }
 
     private static void TryRemove(string p)

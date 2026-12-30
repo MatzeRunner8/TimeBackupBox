@@ -101,7 +101,7 @@
                                   Content="{l:L de='Ganzes System sichern', en='Back up the whole system'}"/>
                         <!-- Systemsicherung und Rettungsstick sind noch in Erprobung -->
                         <Border Background="#E8890C" CornerRadius="3" Padding="6,1,6,1" Margin="10,0,0,0" VerticalAlignment="Center"
-                                ToolTip="{l:L de='Alpha-Version: Sicherung und Rettungsstick funktionieren in Tests, das Starten eines wiederhergestellten Windows ist aber noch nicht erprobt. Verlass dich nicht allein darauf.', en='Alpha version: backup and rescue drive work in tests, but starting a restored Windows has not been proven yet. Do not rely on it alone.'}">
+                                ToolTip="{l:L de='Alpha-Version: Sicherung, Rettungsstick und Wiederherstellung haben einen vollständigen Durchlauf in einer virtuellen Maschine bestanden – das wiederhergestellte Windows startete. Auf echten PCs ist das noch nicht bestätigt. Verlass dich nicht allein darauf.', en='Alpha version: backup, rescue drive and restore passed a complete run in a virtual machine – the restored Windows started. This is not yet confirmed on real PCs. Do not rely on it alone.'}">
                             <TextBlock Text="ALPHA" Foreground="White" FontSize="11" FontWeight="Bold"/>
                         </Border>
                     </StackPanel>
@@ -155,6 +155,9 @@
                                    Text="{l:L de='Spart Platz auf dem Backup-Volume; die Dateien bleiben im Explorer ganz normal lesbar. Gilt für neu gesicherte Dateien und nur auf NTFS-Laufwerken. Bilder, Videos und Archive sind schon komprimiert und bleiben, wie sie sind.', en='Saves space on the backup disk; files stay readable in Explorer as usual. Applies to newly backed-up files and to NTFS drives only. Pictures, videos and archives are already compressed and stay as they are.'}"/>
                     </Grid>
                     <CheckBox x:Name="BatteryBox" Margin="0,4" Click="Option_Changed" Content="{l:L de='Backup während Batteriebetrieb', en='Back up while on battery power'}"/>
+                    <CheckBox x:Name="CompareBox" Margin="0,4,0,0" Click="Option_Changed" Content="{l:L de='Inhalte gründlich vergleichen (langsamer)', en='Compare contents thoroughly (slower)'}"/>
+                    <TextBlock Style="{StaticResource Dim}" FontSize="12" Margin="24,0,0,4" TextWrapping="Wrap"
+                               Text="{l:L de='Sonst gilt eine Datei mit gleicher Größe und Änderungszeit wie im letzten Backup als unverändert. Manche Programme ändern Inhalte, ohne die Zeit zu ändern – dann findet nur der gründliche Vergleich die Änderung. Er liest dafür bei jedem Backup alle Dateien.', en='Otherwise a file with the same size and modification time as in the last backup counts as unchanged. Some programs change contents without changing the time – only the thorough comparison finds such changes. It reads all files on every backup.'}"/>
                     <StackPanel Orientation="Horizontal" Margin="0,4">
                         <CheckBox x:Name="LimitBox" VerticalAlignment="Center" Click="Option_Changed" Content="{l:L de='Für Backups verwendeten Speicherplatz limitieren auf', en='Limit space used for backups to'}"/>
                         <TextBox x:Name="LimitText" Width="80" Margin="10,0,6,0" VerticalAlignment="Center" LostFocus="Option_Changed"/>

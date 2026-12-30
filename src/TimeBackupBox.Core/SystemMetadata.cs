@@ -102,8 +102,25 @@ public sealed class MetadataWriter : IDisposable
         try { File.Delete(_temp); } catch { }
     }
 
-    /// <summary>Liest die Systemdaten eines Backups (beide Fassungen des Formats).</summary>
+    /// <summary>Liest die Systemdaten eines Backups (beide Fassungen des Formats). Streng: eine abgeschnittene oder
+    /// beschädigte Datei ergibt eine <see cref="InvalidDataException"/>, nie stillschweigend weniger Einträge.</summary>
     public static (List<MetaEntry> Entries, List<byte[]> Security) Read(string file)
+    {
+        try { return ReadCore(file); }
+        catch (Exception ex) when (ex is EndOfStreamException or ArgumentOutOfRangeException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException(Loc.T($"Systemdaten unvollständig oder beschädigt: {file}", $"System data incomplete or damaged: {file}"), ex);
+        }
+    }
+
+    private static byte[] ReadExactly(BinaryReader r, int length)
+    {
+        var bytes = r.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException();
+        return bytes;
+    }
+
+    private static (List<MetaEntry> Entries, List<byte[]> Security) ReadCore(string file)
     {
         using var f = File.OpenRead(file);
         var magic = new byte[Magic.Length];
@@ -115,17 +132,21 @@ public sealed class MetadataWriter : IDisposable
         var entries = new List<MetaEntry>();
         for (byte kind; (kind = r.ReadByte()) != 0;)
         {
+            if (kind > (byte)MetaKind.ReparseFile) throw new InvalidDataException(Loc.T($"Systemdaten beschädigt (Eintragsart {kind}): {file}", $"System data damaged (entry kind {kind}): {file}"));
             var path = r.ReadString();
             var attributes = (FileAttributes)r.ReadUInt32();
             var security = r.Read7BitEncodedInt() - 1;
             var length = r.Read7BitEncodedInt();
-            var reparse = length > 0 ? r.ReadBytes(length) : null;
+            var reparse = length > 0 ? ReadExactly(r, length) : null;
             var shortName = v2 ? r.ReadString() : "";
             entries.Add(new MetaEntry(path, (MetaKind)kind, attributes, security, reparse, shortName.Length > 0 ? shortName : null));
         }
         var count = r.Read7BitEncodedInt();
-        var table = new List<byte[]>(count);
-        for (var i = 0; i < count; i++) table.Add(r.ReadBytes(r.Read7BitEncodedInt()));
+        if (count < 0) throw new InvalidDataException(Loc.T($"Systemdaten beschädigt: {file}", $"System data damaged: {file}"));
+        var table = new List<byte[]>(Math.Min(count, 1 << 16));
+        for (var i = 0; i < count; i++) table.Add(ReadExactly(r, r.Read7BitEncodedInt()));
+        if (entries.Any(e => e.SecurityId >= count || e.SecurityId < -1))
+            throw new InvalidDataException(Loc.T($"Systemdaten beschädigt (Berechtigungstabelle passt nicht): {file}", $"System data damaged (permission table does not match): {file}"));
         return (entries, table);
     }
 

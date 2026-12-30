@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.RegularExpressions;
 using TimeBackupBox.Core;
@@ -12,12 +13,39 @@ void Note(string what) => Console.WriteLine("Hinweis: " + what);
 string Inode(string p) => WinId.Of(p);
 bool ReadOnly(string p) => (File.GetAttributes(p) & FileAttributes.ReadOnly) != 0;
 void Write(string p, string text) { Directory.CreateDirectory(Path.GetDirectoryName(p)!); File.WriteAllText(p, text); }
-int Run(string exe, string args)
+(int Code, string Output) Run(string exe, string args)
 {
     using var ps = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
-    ps.StandardOutput.ReadToEnd(); ps.StandardError.ReadToEnd(); ps.WaitForExit();
-    return ps.ExitCode;
+    var output = ps.StandardOutput.ReadToEnd() + ps.StandardError.ReadToEnd();
+    ps.WaitForExit();
+    return (ps.ExitCode, output.Trim());
 }
+// Testaufbau prüfen, bevor die Engine läuft: eine nicht angelegte Junction führte sonst zu irreführenden Folgefehlern.
+void Junction(string link, string target)
+{
+    var (code, output) = Run("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"");
+    if (code != 0 || !Directory.Exists(link) || FileOps.ReparseTag(link) != 0xA0000003)
+        throw new InvalidOperationException($"Testaufbau: Junction {link} ({link.Length} Zeichen) → {target} ({target.Length} Zeichen) nicht angelegt: mklink {code}: {output}");
+}
+var meSid = WindowsIdentity.GetCurrent().User!;
+void Deny(string path, FileSystemRights rights, bool remove = false)
+{
+    var rule = new FileSystemAccessRule(meSid, rights, AccessControlType.Deny);
+    if (Directory.Exists(path))
+    {
+        var di = new DirectoryInfo(path); var acl = di.GetAccessControl();
+        if (remove) acl.RemoveAccessRule(rule); else acl.AddAccessRule(rule);
+        di.SetAccessControl(acl);
+    }
+    else
+    {
+        var fi = new FileInfo(path); var acl = fi.GetAccessControl();
+        if (remove) acl.RemoveAccessRule(rule); else acl.AddAccessRule(rule);
+        fi.SetAccessControl(acl);
+    }
+}
+// Abbrechen erst, wenn alles kopiert ist: der Teilstand ist dann nachweislich vollständig.
+SyncProgress StopAtFinish(CancellationTokenSource c) => new(p => { if (p.Phase == "Backup wird abgeschlossen …") c.Cancel(); });
 
 Loc.German = true;
 var root = Path.Combine(Path.GetTempPath(), "TimeBackupBoxTest-" + Guid.NewGuid().ToString("N")[..8]);
@@ -88,10 +116,10 @@ Check(store.State.UsageBytes == store.MeasureUsage(), $"Platzbuchführung exakt 
 // 4. Abgebrochenes Backup wird fortgesetzt
 clock = clock.AddHours(1);
 var cts = new CancellationTokenSource();
-var progress = new SyncProgress(p => { if (p.Phase == "Backup läuft") cts.Cancel(); });
-var r3 = new BackupEngine(Opts()).Run(cts.Token, progress);
+var r3 = new BackupEngine(Opts()).Run(cts.Token, StopAtFinish(cts));
 Check(r3.Cancelled, "Backup 3 gestoppt");
-Check(store.FindInProgress() != null, ".inProgress bleibt liegen");
+Check(store.FindInProgress() is { } partial4 && File.Exists(Restore.InSnapshot(new Snapshot(default, partial4), Path.Combine(src, "Dokumente", "neu.txt"))),
+    ".inProgress bleibt liegen, die später gelöschte Datei liegt nachweislich darin");
 File.Delete(Path.Combine(src, "Dokumente", "neu.txt"));
 var r4 = new BackupEngine(Opts()).Run();
 Check(r4.Success && store.FindInProgress() == null, "Fortsetzen schließt ab");
@@ -311,12 +339,12 @@ var rp = Path.Combine(root, "reparse");
 Write(Path.Combine(rp, "Daten", "x.txt"), "x");
 Write(Path.Combine(rp, "woanders", "y.txt"), "y");
 var junction = Path.Combine(rp, "Daten", "Verweis");
-Run("cmd.exe", $"/c mklink /J \"{junction}\" \"{Path.Combine(rp, "woanders")}\"");
+Junction(junction, Path.Combine(rp, "woanders"));
 Check((File.GetAttributes(junction) & FileAttributes.ReparsePoint) != 0 && FileOps.ReparseTag(junction) == 0xA0000003, "Junction angelegt, Tag erkannt");
 // WOF-Kompression („compact /exe“) verbirgt ihren Reparse-Punkt; die Datei muss trotzdem normal gesichert werden.
 var wof = Path.Combine(rp, "Daten", "komprimiert.txt");
 File.WriteAllText(wof, string.Concat(Enumerable.Repeat("TimeBackupBox komprimierbarer Text. ", 4000)));
-var wofOk = Run("compact.exe", $"/c /exe:xpress4k \"{wof}\"") == 0;
+var wofOk = Run("compact.exe", $"/c /exe:xpress4k \"{wof}\"").Code == 0;
 if (!wofOk) Note("compact /exe fehlgeschlagen – WOF-Prüfung übersprungen");
 var cloud = Path.Combine(rp, "Daten", "nuronline.docx");
 File.WriteAllText(cloud, "liegt eigentlich in der Cloud");
@@ -520,7 +548,7 @@ Write(Path.Combine(sys, "Programme", "app.exe"), "programm");
 Write(Path.Combine(sys, "Programme", "nur-live.txt"), "steht nur im laufenden System");
 Write(Path.Combine(sys, "Temp-ausgeschlossen", "x.txt"), "x");
 Write(Path.Combine(sys, "Ziel-der-Junction", "geheim.txt"), "darf nicht doppelt gesichert werden");
-Run("cmd.exe", $"/c mklink /J \"{Path.Combine(sys, "Verweis")}\" \"{Path.Combine(sys, "Ziel-der-Junction")}\"");
+Junction(Path.Combine(sys, "Verweis"), Path.Combine(sys, "Ziel-der-Junction"));
 File.SetAttributes(Path.Combine(sys, "Programme", "app.exe"), FileAttributes.ReadOnly | FileAttributes.Archive);
 FileOps.CreateHardLink(Path.Combine(sys, "Programme", "app-zweitname.exe"), Path.Combine(sys, "Programme", "app.exe"));
 var aclFile = new FileInfo(Path.Combine(sys, "Programme", "app.exe"));
@@ -543,7 +571,7 @@ Write(Path.Combine(frozen, "Programme", "nur-im-snapshot.txt"), "eingefrorener S
 Write(Path.Combine(frozen, "Programme", "Ein recht langer Dateiname.txt"), "hat vielleicht einen Kurznamen");
 Write(Path.Combine(frozen, "Temp-ausgeschlossen", "x.txt"), "x");
 Write(Path.Combine(frozen, "Ziel-der-Junction", "geheim.txt"), "darf nicht doppelt gesichert werden");
-Run("cmd.exe", $"/c mklink /J \"{Path.Combine(frozen, "Verweis")}\" \"{Path.Combine(frozen, "Ziel-der-Junction")}\"");
+Junction(Path.Combine(frozen, "Verweis"), Path.Combine(frozen, "Ziel-der-Junction"));
 var fake = new FakeSnapshots(mirror);
 var sysDest = Path.Combine(root, "ziel17"); Directory.CreateDirectory(sysDest);
 var me = WindowsIdentity.GetCurrent().User!.Value;
@@ -585,14 +613,21 @@ var parSrc = Path.Combine(root, "parallel-quelle");
 for (var i = 0; i < 300; i++) Write(Path.Combine(parSrc, $"o{i % 5}", $"u{i % 3}", $"d{i:000}.txt"), new string((char)('a' + i % 26), i * 37 % 20000 + 1));
 File.SetAttributes(Path.Combine(parSrc, "o0", "u0", "d000.txt"), FileAttributes.Hidden | FileAttributes.Archive);
 // Nur der gesicherte Teilbaum: die Ordner darüber („C“, „Users“ …) legt die Engine nur an, ihre Zeit ist die des Laufs.
-string Shape(string snapPath) => string.Join("\n", Directory.EnumerateFileSystemEntries(Restore.InSnapshot(new Snapshot(default, snapPath), parSrc), "*", SearchOption.AllDirectories)
-    .Order(StringComparer.OrdinalIgnoreCase).Select(p =>
-    {
-        var rel = Path.GetRelativePath(snapPath, p);
-        if (Directory.Exists(p)) return $"D {rel} {Directory.GetLastWriteTimeUtc(p):O}";
-        var fi = new FileInfo(p);
-        return $"F {rel} {fi.Length} {fi.LastWriteTimeUtc:O} {fi.Attributes} links={FileOps.LinkCount(p)}";
-    }));
+// Verglichen werden auch die Inhalte und welche Namen im Backup dieselbe Datei sind (Gruppe = erster Name dieser Datei).
+string Shape(string snapPath)
+{
+    var groups = new Dictionary<string, int>();
+    return string.Join("\n", Directory.EnumerateFileSystemEntries(Restore.InSnapshot(new Snapshot(default, snapPath), parSrc), "*", SearchOption.AllDirectories)
+        .Order(StringComparer.OrdinalIgnoreCase).Select(p =>
+        {
+            var rel = Path.GetRelativePath(snapPath, p);
+            if (Directory.Exists(p)) return $"D {rel} {Directory.GetLastWriteTimeUtc(p):O}";
+            var fi = new FileInfo(p);
+            var id = Inode(p);
+            if (!groups.TryGetValue(id, out var g)) groups[id] = g = groups.Count;
+            return $"F {rel} {fi.Length} {fi.LastWriteTimeUtc:O} {fi.Attributes} links={FileOps.LinkCount(p)} gruppe={g} inhalt={Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p)))[..16]}";
+        }));
+}
 BackupResult ParRun(string dest, int par, DateTime c) => new BackupEngine(new BackupOptions { Destination = dest, Sources = [parSrc], Machine = "PAR",
     MinFreeBytes = 0, Clock = () => c, Parallelism = par, Compression = Compression.Strong }).Run();
 var seqDest = Path.Combine(root, "ziel-nacheinander"); var parDest = Path.Combine(root, "ziel-parallel");
@@ -672,7 +707,7 @@ var mixSys2 = new BackupEngine(SysAt(clock.AddHours(2), mixDest, "MIX")).Run();
 Check(mixSys2.Success && new DirectoryInfo(mixStore.MachineDir).GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access) == mixAclBefore, "unveränderte Rechte werden nicht neu gesetzt");
 var linkDest = Path.Combine(root, "ziel19c"); var linkTarget = Path.Combine(root, "ziel19c-anderswo");
 Directory.CreateDirectory(Path.Combine(linkDest, BackupStore.DbName)); Directory.CreateDirectory(linkTarget);
-Run("cmd.exe", $"/c mklink /J \"{Path.Combine(linkDest, BackupStore.DbName, "LINK")}\" \"{linkTarget}\"");
+Junction(Path.Combine(linkDest, BackupStore.DbName, "LINK"), linkTarget);
 var viaLink = new BackupEngine(SysAt(clock, linkDest, "LINK")).Run();
 Check(!viaLink.Success && !Directory.EnumerateFileSystemEntries(linkTarget).Any(), "Systemsicherung schreibt nie durch einen Verknüpfungspunkt an Stelle der Ablage");
 
@@ -742,6 +777,566 @@ Check(new ExclusionRules([]).IsExcluded(@"C:\Users\x\AppData\Local\Microsoft\Win
 var expectedShort = FileOps.ListWithIds(Path.Combine(frozen, "Programme")).First(e => e.Name == "Ein recht langer Dateiname.txt").ShortName;
 var recordedShort = MetadataWriter.Read(Path.Combine(restoreSnap, MetadataWriter.FileName)).Entries.First(e => e.Path.EndsWith("Ein recht langer Dateiname.txt")).ShortName;
 Check(recordedShort == expectedShort, $"Kurzname festgehalten: {expectedShort ?? "(Laufwerk ohne Kurznamen)"} / {recordedShort ?? "–"}");
+
+// 21. Befunde der Prüfung von Build 25 (TB-01 bis TB-20)
+bool Rejects(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
+
+// TB-01: Ersetzen und Löschen entfernen bei einer Verknüpfung nur den Verweis, nie das, worauf er zeigt.
+var j1 = Path.Combine(root, "tb01");
+var j1Data = Path.Combine(j1, "Daten"); Write(Path.Combine(j1Data, "wichtig.txt"), "darf nicht verschwinden");
+var j1Backup = Path.Combine(j1, "aus-dem-backup"); Write(Path.Combine(j1Backup, "neu.txt"), "aus dem Backup");
+bool J1Intact() => File.Exists(Path.Combine(j1Data, "wichtig.txt")) && File.ReadAllText(Path.Combine(j1Data, "wichtig.txt")) == "darf nicht verschwinden";
+var j1Link = Path.Combine(j1, "Ordner"); Junction(j1Link, j1Data);
+Restore.Run(j1Backup, j1Link, Conflict.Replace);
+Check(J1Intact() && File.ReadAllText(Path.Combine(j1Link, "neu.txt")) == "aus dem Backup" && (File.GetAttributes(j1Link) & FileAttributes.ReparsePoint) == 0,
+    "TB-01: Ersetzen einer Junction lässt ihr Ziel unberührt");
+var j1Dir = Path.Combine(j1, "Ordner2"); Directory.CreateDirectory(j1Dir); Junction(Path.Combine(j1Dir, "Verweis"), j1Data);
+Restore.Run(j1Backup, j1Dir, Conflict.Replace);
+Check(J1Intact() && !Directory.Exists(Path.Combine(j1Dir, "Verweis")), "TB-01: Junction in einem ersetzten Ordner – ihr Ziel bleibt");
+var j1Link3 = Path.Combine(j1, "Ordner3"); Junction(j1Link3, j1Data);
+using (var cancelled = new CancellationTokenSource())
+{
+    cancelled.Cancel();
+    try { Restore.Run(j1Backup, j1Link3, Conflict.Replace, cancelled.Token); } catch (OperationCanceledException) { }
+}
+Check(J1Intact() && (File.GetAttributes(j1Link3) & FileAttributes.ReparsePoint) != 0 && !Directory.EnumerateFileSystemEntries(j1).Any(e => e.Contains(".timebackupbox-")),
+    "TB-01: abgebrochenes Wiederherstellen lässt Junction und Ziel, wie sie waren");
+var j1Link4 = Path.Combine(j1, "Ordner4"); Junction(j1Link4, j1Data);
+BackupStore.DeleteTree(j1Link4);
+Check(!Directory.Exists(j1Link4) && J1Intact(), "TB-01: DeleteTree auf eine Junction entfernt nur den Verweis");
+
+// TB-02: Nicht lesbares und nicht verbundenes bleibt in seiner letzten Fassung – über mehrere Läufe und beim Ausdünnen.
+var tb2 = Path.Combine(root, "tb02"); var t2A = Path.Combine(tb2, "A"); var t2B = Path.Combine(tb2, "B");
+var t2Dest = Path.Combine(root, "ziel-tb02"); Directory.CreateDirectory(t2Dest);
+string T2A(string n) => Path.Combine(t2A, n);
+Write(T2A("gesperrt.txt"), "alt gesperrt"); Write(T2A("verboten.txt"), "alt verboten"); Write(T2A("normal.txt"), "normal 1"); Write(T2A("geloescht.txt"), "wird gelöscht");
+var t2b = Path.Combine(t2B, "Unterordner", "b.txt"); Write(t2b, "Daten auf B");
+var c2 = clock;
+long t2Limit = 0;
+BackupOptions T2() => new() { Destination = t2Dest, Sources = [t2A, t2B], Machine = "TB02", MinFreeBytes = 0, Clock = () => c2, LimitBytes = t2Limit };
+var t2r1 = new BackupEngine(T2()).Run();
+var t2Store = new BackupStore(t2Dest, "TB02");
+var t2s1 = t2Store.List().Last();
+Check(t2r1.Success, "TB-02: erstes Backup: " + t2r1.Error);
+Directory.Move(t2B, t2B + "-abgezogen");
+c2 = c2.AddHours(1);
+File.WriteAllText(T2A("normal.txt"), "normal 2 geändert"); File.Delete(T2A("geloescht.txt"));
+File.WriteAllText(T2A("gesperrt.txt"), "neu gesperrt, länger"); File.WriteAllText(T2A("verboten.txt"), "neu verboten, länger");
+Deny(T2A("verboten.txt"), FileSystemRights.ReadData);
+BackupResult t2r2;
+using (new FileStream(T2A("gesperrt.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) t2r2 = new BackupEngine(T2()).Run();
+Deny(T2A("verboten.txt"), FileSystemRights.ReadData, remove: true);
+var t2s2 = t2Store.List().Last();
+Check(t2r2.Success && t2s2.Path == t2r2.Snapshot?.Path, "TB-02: Lauf mit fehlender Quelle, geöffneter und gesperrter Datei gelingt: " + t2r2.Error);
+Check(File.Exists(Restore.InSnapshot(t2s2, t2b)) && File.ReadAllText(Restore.InSnapshot(t2s2, t2b)) == "Daten auf B" && Inode(Restore.InSnapshot(t2s2, t2b)) == Inode(Restore.InSnapshot(t2s1, t2b)),
+    "TB-02: nicht verbundene Quelle bleibt in ihrer letzten Fassung (als Hardlink)");
+Check(File.ReadAllText(Restore.InSnapshot(t2s2, T2A("gesperrt.txt"))) == "alt gesperrt" && File.ReadAllText(Restore.InSnapshot(t2s2, T2A("verboten.txt"))) == "alt verboten",
+    "TB-02: geöffnete und nicht lesbare Datei: letzte Fassung übernommen");
+Check(!File.Exists(Restore.InSnapshot(t2s2, T2A("geloescht.txt"))) && File.ReadAllText(Restore.InSnapshot(t2s2, T2A("normal.txt"))) == "normal 2 geändert",
+    "TB-02: gelöschte Datei bleibt gelöscht, geänderte ist neu");
+var t2i2 = t2r2.Info!;
+Check(t2i2.FilesCarried == 3 && t2i2.Carried.Count == 3 && t2i2.Carried.All(c => c.Since == t2s1.Date) && t2i2.Sources.Contains(t2B, StringComparer.OrdinalIgnoreCase),
+    $"TB-02: übernommene Fassungen vermerkt ({t2i2.FilesCarried} Dateien: {string.Join("; ", t2i2.Carried.Select(c => $"{c.Path} – {c.Reason} – {c.Since:g}"))})");
+Check(t2r2.ProblemCount >= 2, $"TB-02: die Lücken werden trotzdem gemeldet ({t2r2.ProblemCount})");
+for (var k = 3; k <= 4; k++)
+{
+    c2 = c2.AddHours(1);
+    var rk = new BackupEngine(T2()).Run();
+    Check(rk.Success, $"TB-02: Folgelauf {k} ohne B: {rk.Error}");
+}
+var t2s4 = t2Store.List().Last();
+Check(File.Exists(Restore.InSnapshot(t2s4, t2b)) && t2s4.Info!.Carried.Any(c => c.Path.Equals(t2B, StringComparison.OrdinalIgnoreCase) && c.Since == t2s1.Date),
+    "TB-02: nach drei Läufen ohne B steht B noch im neuesten Backup, mit dem Datum seiner letzten Sicherung");
+Check(!File.Exists(Restore.InSnapshot(t2s4, T2A("geloescht.txt"))) && File.ReadAllText(Restore.InSnapshot(t2s4, T2A("gesperrt.txt"))) == "neu gesperrt, länger",
+    "TB-02: wieder lesbare Datei ist aktuell, gelöschte bleibt weg");
+c2 = c2.AddHours(1);
+File.WriteAllText(T2A("normal.txt"), "normal 5, noch einmal geändert");
+t2Limit = t2Store.MeasureUsage() + 100;
+var t2r5 = new BackupEngine(T2()).Run();
+var t2After = t2Store.List();
+Check(t2r5.Success && t2r5.Thinned.Count > 0 && t2After.Count == 5 - t2r5.Thinned.Count && t2r5.Snapshot != null && Directory.Exists(t2r5.Snapshot.Path) && t2After.Last().Path == t2r5.Snapshot.Path,
+    $"TB-02: knappes Limit dünnt aus, das neue Backup bleibt ({t2After.Count} Backups, {t2r5.Thinned.Count} ausgedünnt): {t2r5.Error}");
+Check(File.Exists(Restore.InSnapshot(t2After.Last(), t2b)) && File.ReadAllText(Restore.InSnapshot(t2After.Last(), t2b)) == "Daten auf B" && t2Store.State.UsageBytes == t2Store.MeasureUsage(),
+    "TB-02: nach dem Ausdünnen ist die letzte Fassung von B noch da, Buchführung exakt");
+Directory.Move(t2B + "-abgezogen", t2B);
+
+// TB-03: Die Rettung prüft die Sicherung vollständig, bevor sie etwas löscht.
+var t3 = Path.Combine(root, "tb03"); Directory.CreateDirectory(t3);
+var t3bad = Path.Combine(t3, "kaputt.tbbmeta"); File.WriteAllBytes(t3bad, "TBBMETA9xxxxxxxx"u8.ToArray());
+var goodMeta = File.ReadAllBytes(Path.Combine(sysSnap.Path, MetadataWriter.FileName));
+var t3cut = Path.Combine(t3, "halb.tbbmeta"); File.WriteAllBytes(t3cut, goodMeta[..(goodMeta.Length / 2)]);
+var t3head = Path.Combine(t3, "kopf.tbbmeta"); File.WriteAllBytes(t3head, goodMeta[..8]);
+Check(Rejects(() => MetadataWriter.Read(t3bad)) && Rejects(() => MetadataWriter.Read(t3cut)) && Rejects(() => MetadataWriter.Read(t3head)),
+    "TB-03: beschädigte oder abgeschnittene Systemdaten werden abgelehnt, nie als kürzer gelesen");
+var t3snap = Path.Combine(t3, "2026-11-23-100000"); var t3C = Path.Combine(t3snap, "C");
+var hive = new byte[16384]; "regf"u8.CopyTo(hive);
+Directory.CreateDirectory(Path.Combine(t3C, "Windows", "System32", "config"));
+File.WriteAllBytes(Path.Combine(t3C, SystemRestore.SystemHive), hive);
+File.WriteAllText(Path.Combine(t3C, @"Windows\System32\ntoskrnl.exe"), "MZ Kern");
+void T3Meta(string? skip = null)
+{
+    using var w = new MetadataWriter(t3snap);
+    foreach (var (p, k) in new[] { ("C", MetaKind.Directory), (@"C\Windows", MetaKind.Directory), (@"C\Windows\System32", MetaKind.Directory), (@"C\Windows\System32\config", MetaKind.Directory),
+                                  (@"C\Windows\System32\config\SYSTEM", MetaKind.File), (@"C\Windows\System32\ntoskrnl.exe", MetaKind.File) })
+        if (p != skip) w.Add(new MetaEntry(p, k, k == MetaKind.Directory ? FileAttributes.Directory : FileAttributes.Archive, -1));
+    w.Complete();
+}
+T3Meta();
+RestoreSource? t3src = null;
+try { t3src = SystemRestore.Validate(t3snap, "C"); } catch (Exception ex) { Note("TB-03: " + ex.Message); }
+Check(t3src is { Entries: 6 }, "TB-03: vollständige Systemsicherung besteht die Prüfung");
+T3Meta(@"C\Windows\System32\config\SYSTEM");
+Check(Rejects(() => SystemRestore.Validate(t3snap, "C")), "TB-03: fehlt die Registry in den Systemdaten, wird abgelehnt");
+T3Meta();
+File.WriteAllBytes(Path.Combine(t3C, SystemRestore.SystemHive), new byte[16384]);
+Check(Rejects(() => SystemRestore.Validate(t3snap, "C")), "TB-03: Registry ohne Kennung „regf“ wird abgelehnt");
+File.WriteAllBytes(Path.Combine(t3C, SystemRestore.SystemHive), hive);
+File.Copy(t3head, Path.Combine(t3snap, MetadataWriter.FileName), true);
+Check(Rejects(() => SystemRestore.Validate(t3snap, "C")), "TB-03: Systemdaten nur mit Kopf werden abgelehnt");
+Check(Rejects(() => SystemRestore.Validate(sysSnap.Path, BackupStore.MapSource(sys))), "TB-03: Sicherung ohne Windows wird abgelehnt");
+T3Meta();
+t3src = SystemRestore.Validate(t3snap, "C");
+DiskInfo T3Disk(int n, string serial, int data = 1) => new(n, 500_000_000_000, "Testplatte", 11, false, [], data, serial, "GPT:" + serial);
+var t3target = T3Disk(5, "SN-5");
+var wipes = 0;
+string? Gate(IReadOnlyList<DiskInfo> now, IReadOnlyCollection<int>? blocked = null)
+{
+    try { RestoreGate.Wipe(t3src!, t3target, () => now, blocked ?? Array.Empty<int>(), [1], d => ++wipes); return null; }
+    catch (InvalidOperationException ex) { return ex.Message; }
+}
+Check(Gate([T3Disk(1, "SN-1"), t3target]) == null && wipes == 1, "TB-03/11: alles unverändert – genau dann wird gelöscht");
+Check(Gate([T3Disk(1, "SN-1"), T3Disk(5, "SN-ANDERS")]) != null, "TB-11: anderer Datenträger unter derselben Nummer – nichts gelöscht");
+Check(Gate([T3Disk(1, "SN-1"), t3target, t3target with { Number = 6 }]) != null, "TB-11: zweiter baugleicher Datenträger mit Daten – nicht eindeutig, nichts gelöscht");
+Check(Gate([t3target with { DataPartitions = -1 }]) != null, "TB-11: Partitionstabelle nicht lesbar – nichts gelöscht");
+Check(Gate([t3target], [5]) != null, "TB-10/11: Datenträger trägt inzwischen Backups – nichts gelöscht");
+File.Move(Path.Combine(t3snap, MetadataWriter.FileName), Path.Combine(t3, "weg.tbbmeta"));
+Check(Gate([t3target]) != null, "TB-03: Sicherung nach der Bestätigung nicht mehr erreichbar – nichts gelöscht");
+File.Move(Path.Combine(t3, "weg.tbbmeta"), Path.Combine(t3snap, MetadataWriter.FileName));
+File.SetLastWriteTimeUtc(Path.Combine(t3snap, MetadataWriter.FileName), DateTime.UtcNow.AddMinutes(5));
+Check(Gate([t3target]) != null && wipes == 1, $"TB-03: Sicherung seit der Prüfung verändert – nichts gelöscht; insgesamt {wipes} Löschvorgang");
+
+// TB-04: Ein unlesbarer Ordner ist eine Lücke, kein leerer Ordner.
+var t4 = Path.Combine(root, "tb04"); var t4Dest = Path.Combine(root, "ziel-tb04"); var t4New = Path.Combine(root, "ziel-tb04-neu");
+Write(Path.Combine(t4, "Zu", "geheim.txt"), "eins"); Write(Path.Combine(t4, "Offen", "x.txt"), "lesbar"); Directory.CreateDirectory(Path.Combine(t4, "Leer")); Write(Path.Combine(t4, "Nachbar.txt"), "nachbar");
+Directory.CreateDirectory(t4Dest); Directory.CreateDirectory(t4New);
+var c4 = clock;
+BackupOptions T4(string d) => new() { Destination = d, Sources = [t4], Machine = "TB04", MinFreeBytes = 0, Clock = () => c4 };
+var t4r1 = new BackupEngine(T4(t4Dest)).Run();
+Deny(Path.Combine(t4, "Zu"), FileSystemRights.ListDirectory);
+c4 = c4.AddHours(1);
+var t4r2 = new BackupEngine(T4(t4Dest)).Run();
+var t4r3 = new BackupEngine(T4(t4New)).Run(); // ohne ältere Fassung
+Deny(Path.Combine(t4, "Zu"), FileSystemRights.ListDirectory, remove: true);
+string In4(Snapshot s, params string[] p) => Restore.InSnapshot(s, Path.Combine([t4, .. p]));
+Check(t4r1.Success && t4r2.Success && File.Exists(In4(t4r2.Snapshot!, "Zu", "geheim.txt")) && File.ReadAllText(In4(t4r2.Snapshot!, "Zu", "geheim.txt")) == "eins"
+      && t4r2.Info!.Carried.Any(c => c.Path.Equals(Path.Combine(t4, "Zu"), StringComparison.OrdinalIgnoreCase)),
+    "TB-04: unlesbarer Ordner: die letzte Fassung bleibt, als übernommen vermerkt");
+Check(t4r2.ProblemCount > 0 && Directory.Exists(In4(t4r2.Snapshot!, "Leer")) && File.Exists(In4(t4r2.Snapshot!, "Offen", "x.txt")) && File.Exists(In4(t4r2.Snapshot!, "Nachbar.txt")),
+    "TB-04: Lücke gemeldet; leerer Ordner und Nachbarn normal gesichert");
+Check(t4r3.Success && t4r3.ProblemCount > 0 && !Directory.Exists(In4(t4r3.Snapshot!, "Zu")) && Directory.Exists(In4(t4r3.Snapshot!, "Leer")),
+    "TB-04: ohne ältere Fassung erscheint der unlesbare Ordner nicht als leer gesichert, ein wirklich leerer schon");
+
+// TB-05: Nach dem Zurückstellen der Uhr bleibt das neue Backup erhalten und ist das neueste.
+var t5 = Path.Combine(root, "tb05"); var t5Dest = Path.Combine(root, "ziel-tb05"); Directory.CreateDirectory(t5Dest);
+Write(Path.Combine(t5, "f.txt"), "vor der Umstellung");
+var c5 = new DateTime(2026, 10, 25, 2, 50, 0);
+BackupOptions T5() => new() { Destination = t5Dest, Sources = [t5], Machine = "TB05", MinFreeBytes = 0, Clock = () => c5 };
+var t5r1 = new BackupEngine(T5()).Run();
+c5 = new DateTime(2026, 10, 25, 2, 10, 0); // Ende der Sommerzeit: dieselbe Stunde noch einmal
+File.WriteAllText(Path.Combine(t5, "f.txt"), "nach der Umstellung");
+var t5r2 = new BackupEngine(T5()).Run();
+var t5Store = new BackupStore(t5Dest, "TB05");
+// Solange die Uhr hinter dem neuesten Backup liegt, wird nicht nach Alter ausgedünnt (sonst fiele jedes Mal der Vorgänger weg).
+Check(t5r1.Success && t5r2.Success && t5r2.Snapshot != null && Directory.Exists(t5r2.Snapshot.Path) && t5Store.Latest?.Path == t5r2.Snapshot.Path
+      && File.ReadAllText(Restore.InSnapshot(t5Store.Latest!, Path.Combine(t5, "f.txt"))) == "nach der Umstellung" && t5r2.Thinned.Count == 0 && t5Store.List().Count == 2,
+    $"TB-05: nach Zurückstellen der Uhr bleibt das neue Backup und ist das neueste ({string.Join(", ", t5Store.List().Select(s => s.Name))})");
+for (var k = 0; k < 3; k++)
+{
+    c5 = c5.AddMinutes(5);
+    File.AppendAllText(Path.Combine(t5, "f.txt"), $" {k}");
+    new BackupEngine(T5()).Run();
+}
+Check(t5Store.List().Count == 5, $"TB-05: weitere Läufe bei zurückgestellter Uhr löschen keinen Vorgänger ({t5Store.List().Count} Backups)");
+var t5settings = new Settings { Frequency = Frequency.Hourly, Destination = t5Dest };
+t5settings.ApplyResult(new BackupResult { Success = true, Snapshot = t5Store.Latest, Info = t5Store.Latest!.Info }, c5);
+Check(t5settings.LastSuccess == c5 && t5settings.NextBackup(c5) == c5.AddHours(1),
+    $"TB-05: der letzte Erfolg gilt nach der Uhr, nicht nach dem Namen – automatische Backups setzen nicht aus ({t5settings.LastSuccess:g})");
+
+// TB-06: Fortsetzen veröffentlicht weder abgewählte Quellen noch veraltete Ordner.
+var t6 = Path.Combine(root, "tb06"); var t6A = Path.Combine(t6, "A"); var t6B = Path.Combine(t6, "B");
+var t6Dest = Path.Combine(root, "ziel-tb06"); Directory.CreateDirectory(t6Dest);
+Write(Path.Combine(t6A, "a.txt"), "nur in A"); Write(Path.Combine(t6B, "Sub", "x.txt"), "in B");
+var c6 = clock;
+BackupResult T6(List<string> sources, CancellationTokenSource? stop = null) =>
+    new BackupEngine(new BackupOptions { Destination = t6Dest, Sources = sources, Machine = "TB06", MinFreeBytes = 0, Clock = () => c6 })
+        .Run(stop?.Token ?? default, stop != null ? StopAtFinish(stop) : null);
+var t6Store = new BackupStore(t6Dest, "TB06");
+using (var stop = new CancellationTokenSource())
+    Check(T6([t6A, t6B], stop).Cancelled && t6Store.FindInProgress() is { } p6 && Directory.Exists(Path.Combine(p6, BackupStore.MapSource(t6A))), "TB-06: Teilstand mit A und B");
+c6 = c6.AddHours(1);
+var t6r2 = T6([t6B]);
+Check(t6r2.Success && !Directory.Exists(Restore.InSnapshot(t6r2.Snapshot!, t6A)) && File.Exists(Restore.InSnapshot(t6r2.Snapshot!, Path.Combine(t6B, "Sub", "x.txt")))
+      && t6Store.State.UsageBytes == t6Store.MeasureUsage(), "TB-06: abgewählte Quelle A wird beim Fortsetzen nicht mit veröffentlicht, Buchführung exakt");
+c6 = c6.AddHours(1);
+using (var stop = new CancellationTokenSource()) T6([t6B], stop);
+Directory.Delete(Path.Combine(t6B, "Sub"), true); Write(Path.Combine(t6B, "Sub"), "jetzt eine Datei");
+var t6r4 = T6([t6B]);
+var t6sub = Restore.InSnapshot(t6r4.Snapshot!, Path.Combine(t6B, "Sub"));
+Check(t6r4.Success && File.Exists(t6sub) && !Directory.Exists(t6sub) && File.ReadAllText(t6sub) == "jetzt eine Datei" && t6Store.State.UsageBytes == t6Store.MeasureUsage(),
+    "TB-06: aus einem Ordner wurde seit dem Abbruch eine Datei – im Backup steht die Datei");
+var t6sys = Path.Combine(root, "tb06sys"); var t6frozen = Path.Combine(mirror, t6sys[3..]);
+Write(Path.Combine(t6frozen, "s.txt"), "aus der Schattenkopie"); Write(Path.Combine(t6sys, "s.txt"), "live");
+var t6sysDest = Path.Combine(root, "ziel-tb06sys"); Directory.CreateDirectory(t6sysDest);
+using (var stop = new CancellationTokenSource())
+    new BackupEngine(new BackupOptions { Destination = t6sysDest, Sources = [t6sys], Machine = "TB06S", MinFreeBytes = 0, Clock = () => clock, Snapshots = fake, SystemMetadata = true, OwnerSid = me })
+        .Run(stop.Token, StopAtFinish(stop));
+var t6sysStore = new BackupStore(t6sysDest, "TB06S");
+var t6partial = t6sysStore.FindInProgress();
+var t6r6 = new BackupEngine(new BackupOptions { Destination = t6sysDest, Sources = [t6sys], Machine = "TB06S", MinFreeBytes = 0, Clock = () => clock.AddHours(1) }).Run();
+Check(t6partial != null && t6r6.Success && t6r6.Info!.Kind == "folders" && File.ReadAllText(Restore.InSnapshot(t6r6.Snapshot!, Path.Combine(t6sys, "s.txt"))) == "live"
+      && Directory.GetFiles(t6r6.Snapshot!.Path, "*.tbbmeta*").Length == 0 && t6sysStore.FindInProgress() == null && t6sysStore.State.UsageBytes == t6sysStore.MeasureUsage(),
+    "TB-06: Teilstand einer Systemsicherung wird für eine Ordnersicherung verworfen, nicht fortgesetzt");
+
+// TB-07: Getrennte Dateien bleiben getrennt, vereinte werden eine – im Backup und nach dem Wiederherstellen.
+var t7 = Path.Combine(root, "tb07"); var t7f = Path.Combine(mirror, t7[3..]); Directory.CreateDirectory(t7);
+string F7(string n) => Path.Combine(t7f, n);
+Write(F7("g1.dll"), "gemeinsamer Inhalt"); FileOps.CreateHardLink(F7("g2.dll"), F7("g1.dll"));
+Write(F7("h1.dll"), "gleicher Inhalt"); File.Copy(F7("h1.dll"), F7("h2.dll")); File.SetLastWriteTimeUtc(F7("h2.dll"), File.GetLastWriteTimeUtc(F7("h1.dll")));
+var t7Dest = Path.Combine(root, "ziel-tb07"); Directory.CreateDirectory(t7Dest);
+BackupOptions T7(DateTime c) => new() { Destination = t7Dest, Sources = [t7], Machine = "TB07", MinFreeBytes = 0, Clock = () => c, Snapshots = fake, SystemMetadata = true, OwnerSid = me };
+var t7r1 = new BackupEngine(T7(clock)).Run();
+var g1time = File.GetLastWriteTimeUtc(F7("g1.dll"));
+File.Delete(F7("g2.dll")); File.Copy(F7("g1.dll"), F7("g2.dll")); File.SetLastWriteTimeUtc(F7("g2.dll"), g1time);
+File.Delete(F7("h2.dll")); FileOps.CreateHardLink(F7("h2.dll"), F7("h1.dll"));
+var t7r2 = new BackupEngine(T7(clock.AddHours(1))).Run();
+string In7(BackupResult r, string n) => Restore.InSnapshot(r.Snapshot!, Path.Combine(t7, n));
+Check(t7r1.Success && Inode(In7(t7r1, "g1.dll")) == Inode(In7(t7r1, "g2.dll")) && Inode(In7(t7r1, "h1.dll")) != Inode(In7(t7r1, "h2.dll")), "TB-07: erstes Backup bildet die Gruppen der Quelle ab");
+Check(t7r2.Success && Inode(In7(t7r2, "g1.dll")) != Inode(In7(t7r2, "g2.dll")) && File.ReadAllText(In7(t7r2, "g2.dll")) == "gemeinsamer Inhalt", "TB-07: getrennte Dateien bleiben im Backup getrennt");
+Check(t7r2.Success && Inode(In7(t7r2, "h1.dll")) == Inode(In7(t7r2, "h2.dll")), "TB-07: zu einer Gruppe vereinte Dateien sind im Backup eine Datei");
+var t7Back = Path.Combine(root, "zurueck-tb07");
+var t7rr = new SystemRestore(t7r2.Snapshot!.Path, BackupStore.MapSource(t7), t7Back).Run();
+Check(t7rr.ProblemCount == 0 && Inode(Path.Combine(t7Back, "g1.dll")) != Inode(Path.Combine(t7Back, "g2.dll")) && Inode(Path.Combine(t7Back, "h1.dll")) == Inode(Path.Combine(t7Back, "h2.dll")),
+    "TB-07: nach dem Wiederherstellen getrennt bzw. vereint wie in der Quelle");
+
+// TB-07 (Übernahme): Ein nicht lesbarer Ordner wird übernommen; eine inzwischen getrennte Datei in einem anderen Ordner
+// darf die übernommene alte Datei nicht mitbenutzen.
+var t7c = Path.Combine(root, "tb07c"); var t7cf = Path.Combine(mirror, t7c[3..]); Directory.CreateDirectory(t7c);
+Write(Path.Combine(t7cf, "F1", "a.dll"), "eine Datei, zwei Namen"); Directory.CreateDirectory(Path.Combine(t7cf, "F2"));
+FileOps.CreateHardLink(Path.Combine(t7cf, "F2", "b.dll"), Path.Combine(t7cf, "F1", "a.dll"));
+var t7cDest = Path.Combine(root, "ziel-tb07c"); Directory.CreateDirectory(t7cDest);
+BackupOptions T7c(DateTime c) => new() { Destination = t7cDest, Sources = [t7c], Machine = "TB07C", MinFreeBytes = 0, Clock = () => c, Snapshots = fake, SystemMetadata = true, OwnerSid = me };
+var t7c1 = new BackupEngine(T7c(clock)).Run();
+var t7ctime = File.GetLastWriteTimeUtc(Path.Combine(t7cf, "F1", "a.dll"));
+File.Delete(Path.Combine(t7cf, "F2", "b.dll")); File.Copy(Path.Combine(t7cf, "F1", "a.dll"), Path.Combine(t7cf, "F2", "b.dll")); File.SetLastWriteTimeUtc(Path.Combine(t7cf, "F2", "b.dll"), t7ctime);
+Deny(Path.Combine(t7cf, "F1"), FileSystemRights.ListDirectory);
+var t7c2 = new BackupEngine(T7c(clock.AddHours(1))).Run();
+Deny(Path.Combine(t7cf, "F1"), FileSystemRights.ListDirectory, remove: true);
+string In7c(BackupResult r, params string[] p) => Restore.InSnapshot(r.Snapshot!, Path.Combine([t7c, .. p]));
+Check(t7c1.Success && t7c2.Success && Inode(In7c(t7c1, "F1", "a.dll")) == Inode(In7c(t7c1, "F2", "b.dll")) && File.Exists(In7c(t7c2, "F1", "a.dll"))
+      && t7c2.Info!.Carried.Count == 1 && Inode(In7c(t7c2, "F1", "a.dll")) != Inode(In7c(t7c2, "F2", "b.dll")),
+    "TB-07: übernommener Ordner und inzwischen getrennte Datei bleiben im Backup getrennt");
+
+// TB-08: Gleiche Datei-IDs auf verschiedenen Laufwerken werden nicht zusammengelegt.
+if (Disks.FreeLetters().LastOrDefault() is var t8letter && t8letter == default) Note("TB-08: kein freier Laufwerksbuchstabe – übersprungen");
+else
+{
+    var t8 = Path.Combine(root, "tb08"); Directory.CreateDirectory(t8);
+    var t8f = Path.Combine(mirror, t8[3..]);
+    Write(Path.Combine(t8f, "a.dll"), "Datei mit zwei Namen"); FileOps.CreateHardLink(Path.Combine(t8f, "a2.dll"), Path.Combine(t8f, "a.dll"));
+    // Zweites Laufwerk in der Attrappe: dieselben Datei-IDs (Hardlinks auf dieselbe Datei) unter einem anderen Buchstaben
+    var t8other = $@"{t8letter}:\tb08-{Guid.NewGuid().ToString("N")[..6]}";
+    var t8otherFrozen = Path.Combine(mirror, t8other[3..]); Directory.CreateDirectory(t8otherFrozen);
+    FileOps.CreateHardLink(Path.Combine(t8otherFrozen, "a.dll"), Path.Combine(t8f, "a.dll"));
+    FileOps.CreateHardLink(Path.Combine(t8otherFrozen, "a2.dll"), Path.Combine(t8f, "a.dll"));
+    var t8Dest = Path.Combine(root, "ziel-tb08"); Directory.CreateDirectory(t8Dest);
+    var t8r = new BackupEngine(new BackupOptions { Destination = t8Dest, Sources = [t8, t8other], Machine = "TB08", MinFreeBytes = 0, Clock = () => clock, Snapshots = fake, SystemMetadata = true, OwnerSid = me }).Run();
+    string In8(string source, string n) => Restore.InSnapshot(t8r.Snapshot!, Path.Combine(source, n));
+    Check(t8r.Success && Inode(In8(t8, "a.dll")) == Inode(In8(t8, "a2.dll")) && Inode(In8(t8other, "a.dll")) == Inode(In8(t8other, "a2.dll"))
+          && Inode(In8(t8, "a.dll")) != Inode(In8(t8other, "a.dll")), $"TB-08: Hardlink-Gruppen je Laufwerk, nicht über Laufwerke hinweg ({t8r.Error})");
+}
+
+// TB-09: Eine Systemsicherung ohne Windows gibt es nicht.
+Check(SystemRunner.SourceProblem([@"D:\Daten"], [], @"C:\") != null, "TB-09: ohne das Windows-Laufwerk keine Systemsicherung");
+Check(SystemRunner.SourceProblem([@"C:\", @"D:\Daten"], [], @"C:\") == null, "TB-09: mit dem ganzen Windows-Laufwerk in Ordnung");
+Check(SystemRunner.SourceProblem([@"C:\"], [@"C:\Windows\System32"], @"C:\") != null && SystemRunner.SourceProblem([@"C:\"], [@"C:\Windows"], @"C:\") != null
+      && SystemRunner.SourceProblem([@"C:\"], ["*.exe"], @"C:\") != null && SystemRunner.SourceProblem([@"C:\"], [@"C:\Windows\Temp", "*.iso"], @"C:\") == null,
+    "TB-09: Ausschluss wichtiger Systempfade wird erkannt, harmlose Ausschlüsse nicht");
+var t9dir = Path.Combine(root, "tb09-dienst"); Directory.CreateDirectory(SystemRunner.EngineDir(t9dir));
+var t9dest = Path.Combine(root, "ziel-tb09"); Directory.CreateDirectory(t9dest);
+var t9created = fake.Created;
+new Settings { SystemBackup = true, OwnerSid = me, Sources = [Path.Combine(root, "quelle")], Destination = t9dest, StoragePath = Path.Combine(t9dir, "settings.json") }.Save();
+Json.Write(SystemRunner.RequestPath(t9dir), new RunRequest { RunId = "abc123", Requested = DateTime.Now });
+var t9early = false;
+var t9r = SystemRunner.Run(t9dir, fake, beforeBackup: () => t9early = Json.Read<EngineStatus>(SystemRunner.StatusPath(t9dir)) is { RunId: "abc123", Running: true });
+var t9status = Json.Read<EngineStatus>(SystemRunner.StatusPath(t9dir));
+Check(!t9r.Success && t9r.Error?.Contains("Windows-Laufwerk") == true && fake.Created == t9created && !Directory.Exists(Path.Combine(t9dest, BackupStore.DbName)), $"TB-09: der Dienst verweigert eine Systemsicherung ohne Windows-Laufwerk ({t9r.Error})");
+Check(t9status is { RunId: "abc123", Running: false, ProcessId: > 0, Result: not null } && !File.Exists(SystemRunner.RequestPath(t9dir)),
+    "TB-14: der Dienst meldet den Lauf unter der angeforderten Kennung, mit Prozess und Abschluss");
+Check(t9early, "TB-14: der Lauf ist gemeldet, bevor die Vorarbeiten (WinRE, alte Schattenkopien) beginnen");
+
+// TB-10: Ablagen werden auch tief und unter „Users“ gefunden; eine unvollständige Suche sagt nicht „keine Backups“.
+var t10 = Path.Combine(root, "tb10");
+string L(int n) => Path.Combine(t10, "Laufwerk" + n);
+var dep3 = Path.Combine(L(1), "A", "B", "C"); var dep4 = Path.Combine(L(2), "A", "B", "C", "D"); var du = Path.Combine(L(3), "Users", "Max", "Backups");
+foreach (var d in new[] { dep3, dep4, du }) Directory.CreateDirectory(Path.Combine(d, BackupStore.DbName));
+Check(RescueMedia.HoldsBackups(L(1)) && RescueMedia.Findable(dep3, L(1)), "TB-10: Ablage drei Ebenen tief gefunden");
+var scan4 = RescueMedia.Scan(L(2), RescueMedia.SearchDepth);
+Check(scan4.Stores.Count == 0 && !scan4.Complete && !RescueMedia.Findable(dep4, L(2)), "TB-10: vier Ebenen tief: nicht gefunden, und die Suche meldet sich als unvollständig");
+Check(RescueMedia.Register(dep4, L(2)) && RescueMedia.HoldsBackups(L(2)) && RescueMedia.Findable(dep4, L(2)), "TB-10: eine registrierte Ablage wird in jeder Tiefe gefunden");
+var t10empty = Path.Combine(t10, "leer"); Write(Path.Combine(t10empty, "Users", "Max", "AppData", "Local", "x", BackupStore.DbName, "kein.txt"), "unter AppData wird nicht gesucht");
+Check(RescueMedia.HoldsBackups(L(3)) && !RescueMedia.HoldsBackups(t10empty),
+    "TB-10: Ablage unter Users gefunden, unter AppData wird nicht gesucht");
+Check(RescueMedia.Scan(t10empty, RescueMedia.StickDepth, thorough: true).Stores.Count == 1, "TB-10: die gründliche Suche (vor dem Löschen) findet auch Ablagen unter AppData");
+VolumeInfo Vol(string mount) => new("v", [mount + "\\"], "Stick", "NTFS", 8_000_000_000, [99]);
+var stick = sysDisk with { Number = 99, BusType = 7, DataPartitions = 1, Size = 8_000_000_000, Serial = "S", LayoutId = "MBR:1" };
+Check(RescueMedia.Unsuitable(stick with { Volumes = [Vol(L(2))] }) != null && RescueMedia.Unsuitable(stick with { Volumes = [Vol(L(3))] }) != null,
+    "TB-10: Datenträger mit (auch tief liegenden) Backups ist als Rettungsstick ausgeschlossen");
+Check(RescueMedia.Unsuitable(stick with { Volumes = [Vol(t10empty)] }) != null, "TB-10: Stick mit einer Ablage unter AppData ist ausgeschlossen");
+Check(RescueMedia.Unsuitable(stick with { Volumes = [], DataPartitions = -1 }) != null, "TB-11: Stick mit nicht lesbarer Partitionstabelle ist ausgeschlossen");
+// Registrierung folgt keiner Verknüpfung (der Dienst schreibt mit Systemrechten in die Wurzel eines Laufwerks).
+var t10r = Path.Combine(t10, "Laufwerk4"); var t10rStore = Path.Combine(t10r, "A", "B", "C", "D"); Directory.CreateDirectory(t10rStore);
+var t10rOther = Path.Combine(t10, "fremd.txt"); File.WriteAllText(t10rOther, "fremde Datei");
+FileOps.CreateHardLink(Path.Combine(t10r, RescueMedia.RegistryFile), t10rOther);
+Check(!RescueMedia.Register(t10rStore, t10r) && File.ReadAllText(t10rOther) == "fremde Datei", "TB-10: eine Registrierungsdatei mit weiterem Namen wird weder gelesen noch beschrieben");
+File.Delete(Path.Combine(t10r, RescueMedia.RegistryFile));
+var t10link = false;
+try { File.CreateSymbolicLink(Path.Combine(t10r, RescueMedia.RegistryFile), t10rOther); t10link = true; }
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Note("TB-10: Symlinks ohne Entwicklermodus nicht möglich – Prüfung übersprungen"); }
+if (t10link)
+{
+    Check(!RescueMedia.Register(t10rStore, t10r) && File.ReadAllText(t10rOther) == "fremde Datei", "TB-10: eine Registrierungsdatei, die ein Symlink ist, bleibt unberührt");
+    File.Delete(Path.Combine(t10r, RescueMedia.RegistryFile));
+}
+Check(!RescueMedia.Register(t10rStore, t10r, driveRootOnly: true), "TB-10: der Dienst registriert nur in der Wurzel eines Laufwerksbuchstabens");
+var t10rStore2 = Path.Combine(t10r, "X", "Y", "Z", "W"); Directory.CreateDirectory(t10rStore2);
+Directory.CreateDirectory(Path.Combine(t10rStore, BackupStore.DbName)); Directory.CreateDirectory(Path.Combine(t10rStore2, BackupStore.DbName));
+Check(RescueMedia.Register(t10rStore, t10r) && RescueMedia.Register(t10rStore2, t10r) && RescueMedia.Register(t10rStore, t10r)
+      && RescueMedia.Scan(t10r, 0).Stores.Count == 2 && (File.GetAttributes(Path.Combine(t10r, RescueMedia.RegistryFile)) & FileAttributes.Hidden) != 0
+      && !Directory.EnumerateFiles(t10r, "*.tmp-*").Any(),
+    "TB-10: mehrere Ablagen registriert, versteckt, ohne Doppel und ohne Reste");
+// Prüfung Build 30: dieselben Regeln wie die schnelle Suche (Systemordner, AppData); Ordnernamen mit „..“ sind erlaubt.
+var t10s = Path.Combine(t10, "Laufwerk5"); var t10sStore = Path.Combine(t10s, "Sys"); Directory.CreateDirectory(Path.Combine(t10sStore, BackupStore.DbName));
+File.SetAttributes(t10sStore, FileAttributes.Directory | FileAttributes.System);
+var t10dots = Path.Combine(t10s, "a..b", "B", "C", "D"); Directory.CreateDirectory(Path.Combine(t10dots, BackupStore.DbName));
+Check(!RescueMedia.Findable(t10sStore, t10s) && !RescueMedia.Findable(Path.Combine(t10sStore, "neu"), t10s)
+      && !RescueMedia.Findable(Path.Combine(t10s, "Users", "Max", "AppData", "B"), t10s) && RescueMedia.Findable(Path.Combine(t10s, "frei"), t10s),
+    "TB-10: eine Ablage in einem Systemordner oder unter AppData gilt als nicht von selbst auffindbar");
+Check(RescueMedia.Register(t10sStore, t10s) && RescueMedia.Register(t10dots, t10s) && RescueMedia.Findable(t10sStore, t10s) && RescueMedia.Findable(t10dots, t10s),
+    "TB-10: Ablagen im Systemordner und unter „a..b“ werden registriert und gefunden");
+File.SetAttributes(t10sStore, FileAttributes.Directory);
+
+// TB-11: Datenträger werden eindeutig wiedererkannt.
+var t11a = T3Disk(3, "SN-A");
+Check(t11a.Identity != (t11a with { Serial = "SN-B" }).Identity && t11a.IdentityKey == (t11a with { Number = 4 }).IdentityKey && t11a.IdentityKey != (t11a with { LayoutId = "GPT:x" }).IdentityKey,
+    "TB-11: Erkennung umfasst Seriennummer und Kennung der Partitionstabelle");
+Check(!Disks.Ambiguous(T3Disk(7, "", 0), [T3Disk(7, "", 0), T3Disk(8, "", 0)]) && Disks.Ambiguous(T3Disk(7, "", 1), [T3Disk(7, "", 1), T3Disk(8, "", 1)]),
+    "TB-11: baugleiche leere Datenträger sind unkritisch, baugleiche mit Daten nicht eindeutig");
+Check(sysDisk.LayoutId.StartsWith("GPT:") || sysDisk.LayoutId.StartsWith("MBR:"), "TB-11: Kennung der Partitionstabelle der Windows-Platte gelesen: " + sysDisk.LayoutId);
+var t11gone = Path.Combine(root, "tb11-gewechselt");
+Check(new BackupStore(t11gone, "X").LockExisting() == null && !Directory.Exists(t11gone), "TB-11: Löschen auf einem gewechselten Laufwerk legt dort nichts an");
+
+// TB-12: Knappes Limit mit gut komprimierbarer Datei: es zählt die komprimierte Größe, nicht die Vormerkung.
+var t12 = Path.Combine(root, "tb12");
+var zipBytes = new byte[8 << 20]; new Random(12).NextBytes(zipBytes);
+var txtBytes = System.Text.Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("TimeBackupBox ", (40 << 20) / 14 + 1)))[..(40 << 20)];
+void T12Source(string dir, string txt, string zip) { Directory.CreateDirectory(dir); File.WriteAllBytes(Path.Combine(dir, txt), txtBytes); File.WriteAllBytes(Path.Combine(dir, zip), zipBytes); }
+T12Source(Path.Combine(t12, "AB"), "A.txt", "B.zip"); T12Source(Path.Combine(t12, "BA"), "B.txt", "A.zip");
+const long limit12 = 42L << 20;
+BackupResult T12(string dir, string tag, int par, long limit, Compression comp, DateTime? at = null)
+{
+    var d = Path.Combine(root, "ziel-tb12-" + tag); Directory.CreateDirectory(d);
+    return new BackupEngine(new BackupOptions { Destination = d, Sources = [Path.Combine(t12, dir)], Machine = "TB12", MinFreeBytes = 0, Clock = () => at ?? clock, Parallelism = par, Compression = comp, LimitBytes = limit }).Run();
+}
+BackupStore T12Store(string tag) => new(Path.Combine(root, "ziel-tb12-" + tag), "TB12");
+foreach (var (dir, par) in new[] { ("AB", 1), ("AB", 4), ("BA", 1), ("BA", 4) })
+{
+    var r = T12(dir, $"{dir}{par}", par, limit12, Compression.Strong);
+    var st12 = T12Store($"{dir}{par}");
+    Check(r.Success && st12.State.UsageBytes <= limit12 && st12.State.UsageBytes == st12.MeasureUsage(),
+        $"TB-12: Limit 42 MiB, 40 MiB Text und 8 MiB Archiv ({dir}, {par} Thread(s)): passt dank Komprimierung ({r.Error}, {st12.State.UsageBytes:N0} Byte)");
+}
+File.AppendAllText(Path.Combine(t12, "AB", "A.txt"), "geändert");
+var t12again = T12("AB", "AB4", 4, limit12, Compression.Strong, clock.AddHours(1));
+Check(t12again.Success && T12Store("AB4").List().Count == 2 && t12again.Thinned.Count == 0, "TB-12: zweiter Lauf löscht kein altes Backup nur wegen der kurzzeitigen Vormerkung");
+Check(T12("AB", "ohne", 4, 0, Compression.Strong).Success, "TB-12: Kontrolllauf ohne Limit");
+var t12off = T12("AB", "aus", 4, limit12, Compression.Off);
+Check(!t12off.Success && t12off.OutOfSpace && T12Store("aus").List().Count == 0, $"TB-12: ohne Komprimierung passen 48 MiB nicht in 42 MiB ({t12off.Error})");
+
+// TB-13: Mehrere Treffer gleichen Namens ersetzen sich beim Zurückspielen nicht gegenseitig.
+var t13 = Path.Combine(root, "tb13");
+Write(Path.Combine(t13, "backup", "A", "Bericht.txt"), "Bericht aus A"); Write(Path.Combine(t13, "backup", "B", "Bericht.txt"), "Bericht aus B");
+var t13To = Path.Combine(t13, "leer"); Directory.CreateDirectory(t13To);
+var t13Targets = Restore.DistinctTargets([(Path.Combine(t13To, "Bericht.txt"), false), (Path.Combine(t13To, "Bericht.txt"), false)]);
+var t13Done = new[] { Restore.Run(Path.Combine(t13, "backup", "A", "Bericht.txt"), t13Targets[0], Conflict.KeepBoth), Restore.Run(Path.Combine(t13, "backup", "B", "Bericht.txt"), t13Targets[1], Conflict.KeepBoth) };
+Check(t13Targets[0] != t13Targets[1] && t13Done.All(p => p != null) && File.ReadAllText(t13Done[0]!) == "Bericht aus A" && File.ReadAllText(t13Done[1]!) == "Bericht aus B"
+      && Directory.GetFiles(t13To).Length == 2, $"TB-13: zwei Treffer gleichen Namens landen beide im Ziel ({string.Join(", ", t13Done.Select(p => Path.GetFileName(p)))})");
+var t13Late = Restore.Run(Path.Combine(t13, "backup", "B", "Bericht.txt"), t13Targets[0], Conflict.KeepBoth);
+Check(t13Late != null && t13Late != t13Targets[0] && File.ReadAllText(t13Targets[0]) == "Bericht aus A", "TB-13: ein inzwischen belegtes Ziel wird ohne Rückfrage nicht ersetzt");
+
+// TB-14: Die Oberfläche verfolgt nur den angeforderten Lauf und erkennt einen abgebrochenen.
+var t14now = new DateTime(2026, 11, 23, 12, 0, 0);
+var t14req = t14now.AddSeconds(-10);
+EngineStatus St(string id, bool running, DateTime updated) => new() { RunId = id, Running = running, Updated = updated, ProcessId = 4242 };
+Check(SystemRunner.Judge(St("alt", false, t14now.AddSeconds(-5)), "neu", t14req, t14now, _ => true) == RunState.Waiting
+      && SystemRunner.Judge(St("alt", false, t14now.AddSeconds(-5)), "neu", t14now.AddMinutes(-2), t14now, _ => true) == RunState.NoResponse,
+    "TB-14: ein kurz zuvor beendeter alter Lauf gilt nicht als der angeforderte");
+Check(SystemRunner.Judge(St("neu", true, t14now.AddMinutes(-10)), "neu", t14req, t14now, _ => false) == RunState.Lost, "TB-14: abrupt beendeter Lauf (kein Lebenszeichen, Prozess fort) wird erkannt");
+Check(SystemRunner.Judge(St("neu", true, t14now.AddMinutes(-10)), "neu", t14req, t14now, _ => true) == RunState.Running, "TB-14: langsamer Lauf, dessen Prozess noch arbeitet, gilt nicht als beendet");
+Check(SystemRunner.Judge(St("neu", true, t14now.AddSeconds(-3)), "neu", t14req, t14now, _ => false) == RunState.Running
+      && SystemRunner.Judge(St("neu", false, t14now), "neu", t14req, t14now, _ => false) == RunState.Finished, "TB-14: laufender und fertiger Lauf");
+
+// TB-15: Hardlinks zählen beim Platz einmal – in der Schätzung und beim Fortsetzen.
+var t15 = Path.Combine(root, "tb15"); var t15f = Path.Combine(mirror, t15[3..]); Directory.CreateDirectory(t15); Directory.CreateDirectory(t15f);
+var mib = new byte[1 << 20]; new Random(15).NextBytes(mib);
+File.WriteAllBytes(Path.Combine(t15f, "eins.bin"), mib); FileOps.CreateHardLink(Path.Combine(t15f, "zwei.bin"), Path.Combine(t15f, "eins.bin"));
+BackupOptions T15(string d, long limit, DateTime c) => new() { Destination = d, Sources = [t15], Machine = "TB15", MinFreeBytes = 0, Clock = () => c, Snapshots = fake,
+    SystemMetadata = true, OwnerSid = me, LimitBytes = limit, Compression = Compression.Off };
+var t15Dest = Path.Combine(root, "ziel-tb15"); Directory.CreateDirectory(t15Dest);
+var t15r = new BackupEngine(T15(t15Dest, 3L << 19, clock)).Run();
+var t15Store = new BackupStore(t15Dest, "TB15");
+Check(t15r.Success && t15Store.State.UsageBytes == t15Store.MeasureUsage(), $"TB-15: 1 MiB unter zwei Namen passt in 1,5 MiB – die Schätzung zählt den Inhalt einmal ({t15r.Error})");
+var t15Dest2 = Path.Combine(root, "ziel-tb15b"); Directory.CreateDirectory(t15Dest2);
+using (var stop = new CancellationTokenSource()) new BackupEngine(T15(t15Dest2, 4L << 20, clock)).Run(stop.Token, StopAtFinish(stop));
+var t15r2 = new BackupEngine(T15(t15Dest2, 4L << 20, clock.AddHours(1))).Run();
+var t15Store2 = new BackupStore(t15Dest2, "TB15");
+// Wo Windows die Namen einer Datei nicht nennt (FindFirstFileNameW, etwa in virtualisierten Ordnern), bleibt offen, ob die
+// Gruppe nur im Teilstand liegt: dann muss die Zahl als unsicher gelten und beim nächsten Lauf neu gezählt werden.
+var t15names = FileOps.LinkNames(Path.Combine(t15f, "eins.bin"));
+if (t15names == null) Note("TB-15: Windows nennt hier die Namen einer Datei nicht – geprüft wird das Neuzählen");
+Check(t15r2.Success && (t15names == null
+        ? t15Store2.UsageNeedsRecount()
+        : t15r2.Info!.BytesStored == 1 << 20 && !t15Store2.UsageNeedsRecount() && t15Store2.State.UsageBytes == t15Store2.MeasureUsage()),
+    $"TB-15: Gruppe nur im Teilstand: einmal verbucht ({t15r2.Info?.BytesStored:N0} Byte, {t15Store2.State.UsageBytes:N0} / {t15Store2.MeasureUsage():N0})");
+t15Store2.Recount();
+Check(t15Store2.State.UsageBytes == t15Store2.MeasureUsage() && !t15Store2.UsageNeedsRecount(), "TB-15: nach dem Neuzählen stimmt die Buchführung");
+Check(t15names == null || t15names.Count == 2 && t15names.All(n => n.EndsWith(@"\eins.bin", StringComparison.OrdinalIgnoreCase) || n.EndsWith(@"\zwei.bin", StringComparison.OrdinalIgnoreCase)),
+    $"TB-15: alle Namen einer Datei gelesen ({string.Join(" | ", t15names ?? [])})");
+
+// TB-15 (Übernahme beim Fortsetzen): Was der abgebrochene Lauf frisch kopiert hat, bleibt bei der Übernahme liegen – die
+// Platzbilanz muss es kennen oder neu zählen.
+var t15c = Path.Combine(root, "tb15c"); var t15cSrc = Path.Combine(t15c, "USB"); Write(Path.Combine(t15cSrc, "alt.txt"), "alt");
+var t15cHome = Path.Combine(t15c, "Daheim"); Write(Path.Combine(t15cHome, "da.txt"), "immer verbunden");
+var t15cDest = Path.Combine(root, "ziel-tb15c"); Directory.CreateDirectory(t15cDest);
+BackupOptions T15c(DateTime c) => new() { Destination = t15cDest, Sources = [t15cSrc, t15cHome], Machine = "TB15C", MinFreeBytes = 0, Clock = () => c, Compression = Compression.Off };
+new BackupEngine(T15c(clock)).Run();
+File.WriteAllBytes(Path.Combine(t15cSrc, "neu.bin"), mib);
+using (var stop = new CancellationTokenSource()) new BackupEngine(T15c(clock.AddHours(1))).Run(stop.Token, StopAtFinish(stop));
+new BackupStore(t15cDest, "TB15C").Recount(); // Ausgangslage: die Buchführung ist bekannt und stimmt
+Directory.Move(t15cSrc, t15cSrc + "-abgezogen");
+var t15c3 = new BackupEngine(T15c(clock.AddHours(2))).Run();
+Directory.Move(t15cSrc + "-abgezogen", t15cSrc);
+var t15cStore = new BackupStore(t15cDest, "TB15C");
+Check(t15c3.Success && t15c3.Info!.Carried.Count == 1 && File.Exists(Restore.InSnapshot(t15c3.Snapshot!, Path.Combine(t15cSrc, "neu.bin")))
+      && (t15cStore.UsageNeedsRecount() || t15cStore.State.UsageBytes == t15cStore.MeasureUsage()),
+    $"TB-15: übernommene Quelle beim Fortsetzen: frisch Kopiertes ist gezählt oder wird neu gezählt ({t15cStore.State.UsageBytes:N0} / {t15cStore.MeasureUsage():N0})");
+
+// VM-Test Build 26: Vor der Schattenkopie wird die Registry weggeschrieben (sonst fehlte ein kurz davor installiertes
+// Programm in der Registry der Sicherung). Ohne Adminrechte geht das mindestens für den eigenen Hive.
+var (regFlushed, regFailed) = RegistryHives.Flush();
+Check(regFlushed > 0 && !regFailed.Contains(meSid.Value, StringComparer.OrdinalIgnoreCase),
+    $"Registry: geladene Hives werden auf die Platte geschrieben ({regFlushed}, nicht: {string.Join(", ", regFailed)})");
+// VM-Test Build 28: die Wiederherstellung schreibt vor „Fertig“ alles auf den Datenträger (Erfolg braucht Adminrechte).
+var flushOwn = FileOps.FlushVolume(root);
+Check(!FileOps.FlushVolume(@"\\server\share\x"), $"Volume wegschreiben: Netzwerkpfad abgelehnt, lokales Volume ohne Ausnahme ({flushOwn})");
+var hiveFiles = RegistryHives.Files();
+Check(hiveFiles.Contains(Path.Combine(Environment.SystemDirectory, "config", "SOFTWARE"), StringComparer.OrdinalIgnoreCase),
+    $"Registry: die Dateien der geladenen Hives sind bekannt ({hiveFiles.Count})");
+// Windows schreibt Hives und ihre Logs, ohne Größe oder Zeit anzupassen: Sie werden immer mit dem Inhalt verglichen.
+var hv = Path.Combine(root, "hives"); var hvDest = Path.Combine(root, "ziel-hives"); Directory.CreateDirectory(hvDest);
+Write(Path.Combine(hv, "HIVE"), "Hive-Inhalt 1"); Write(Path.Combine(hv, "HIVE.LOG1"), "Log-Stand 111");
+Write(Path.Combine(hv, "TxR", "x.TxR.blf"), "TxR-Stand 1"); Write(Path.Combine(hv, "anders.txt"), "gewöhnlich 1");
+BackupOptions Hv(DateTime c) => new() { Destination = hvDest, Sources = [hv], Machine = "HIVES", MinFreeBytes = 0, Clock = () => c, AlwaysCompare = [Path.Combine(hv, "HIVE")] };
+var hv1 = new BackupEngine(Hv(clock)).Run();
+foreach (var (hvRel, hvText) in new[] { ("HIVE.LOG1", "Log-Stand 222"), (@"TxR\x.TxR.blf", "TxR-Stand 2"), ("anders.txt", "gewöhnlich 2") })
+{
+    var hvPath = Path.Combine(hv, hvRel); var hvTime = File.GetLastWriteTimeUtc(hvPath);
+    File.WriteAllText(hvPath, hvText); File.SetLastWriteTimeUtc(hvPath, hvTime); // wie Windows: gleiche Größe, gleiche Zeit
+}
+var hv2 = new BackupEngine(Hv(clock.AddHours(1))).Run();
+string InHv(BackupResult r, string rel) => Restore.InSnapshot(r.Snapshot!, Path.Combine(hv, rel));
+Check(hv1.Success && hv2.Success && File.ReadAllText(InHv(hv2, "HIVE.LOG1")) == "Log-Stand 222" && File.ReadAllText(InHv(hv2, @"TxR\x.TxR.blf")) == "TxR-Stand 2"
+      && Inode(InHv(hv2, "HIVE")) == Inode(InHv(hv1, "HIVE")) && File.ReadAllText(InHv(hv1, "HIVE.LOG1")) == "Log-Stand 111"
+      && File.ReadAllText(InHv(hv2, "anders.txt")) == "gewöhnlich 1",
+    "Registry: Logs mit gleicher Größe und Zeit, aber neuem Inhalt werden neu gesichert; der unveränderte Hive bleibt verlinkt");
+// Prüfung Build 30: auch Hives, die gerade nicht geladen sind (abgemeldete Benutzer, App-Hives, COMPONENTS), erkennt die
+// Sicherung – an ihrem .LOG1/.LOG2 im selben Ordner – und verlinkt sie nie ungeprüft.
+var hu = Path.Combine(root, "hives-ungeladen"); var huDest = Path.Combine(root, "ziel-hives-ungeladen"); Directory.CreateDirectory(huDest);
+Write(Path.Combine(hu, "APP.DAT"), "App-Hive 1"); Write(Path.Combine(hu, "APP.DAT.LOG2"), "Log 1");
+Write(Path.Combine(hu, "x.regtrans-ms"), "Trans 1"); Write(Path.Combine(hu, "normal.dat"), "normal 1");
+BackupOptions Hu(DateTime c) => new() { Destination = huDest, Sources = [hu], Machine = "HIVES2", MinFreeBytes = 0, Clock = () => c, AlwaysCompare = [] };
+var hu1 = new BackupEngine(Hu(clock)).Run();
+foreach (var (huRel, huText) in new[] { ("APP.DAT", "App-Hive 2"), ("APP.DAT.LOG2", "Log 2"), ("x.regtrans-ms", "Trans 2"), ("normal.dat", "normal 2") })
+{
+    var huPath = Path.Combine(hu, huRel); var huTime = File.GetLastWriteTimeUtc(huPath);
+    File.WriteAllText(huPath, huText); File.SetLastWriteTimeUtc(huPath, huTime);
+}
+var hu2 = new BackupEngine(Hu(clock.AddHours(1))).Run();
+string InHu(string rel) => File.ReadAllText(Restore.InSnapshot(hu2.Snapshot!, Path.Combine(hu, rel)));
+Check(hu1.Success && hu2.Success && InHu("APP.DAT") == "App-Hive 2" && InHu("APP.DAT.LOG2") == "Log 2" && InHu("x.regtrans-ms") == "Trans 2" && InHu("normal.dat") == "normal 1",
+    "Registry: ein nicht geladener Hive (erkannt an seinem Log) und Transaktionsprotokolle werden immer mit dem Inhalt verglichen");
+
+// VM-Test Build 30: NTFS trägt Größe und Zeit einer geöffneten Datei erst beim Schließen in die Ordnerauflistung ein
+// (Datenbanken, Outlook-Dateien, virtuelle Platten). Die Sicherung fragt die Datei selbst.
+var op = Path.Combine(root, "offen"); var opDest = Path.Combine(root, "ziel-offen"); Directory.CreateDirectory(opDest);
+var opFile = Path.Combine(op, "db.bin"); Write(opFile, "Stand A");
+File.SetLastWriteTimeUtc(opFile, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+BackupOptions Op(DateTime c) => new() { Destination = opDest, Sources = [op], Machine = "OFFEN", MinFreeBytes = 0, Clock = () => c };
+var op1 = new BackupEngine(Op(clock)).Run();
+BackupResult op2; DateTime opListed, opReal;
+using (var opHandle = new FileStream(opFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+{
+    opHandle.Write("Stand B"u8); opHandle.Flush(); // an Windows übergeben; FlushFileBuffers trüge die Auflistung schon nach
+    opListed = new DirectoryInfo(op).GetFiles("db.bin")[0].LastWriteTimeUtc; opReal = File.GetLastWriteTimeUtc(opFile);
+    op2 = new BackupEngine(Op(clock.AddHours(1))).Run();
+}
+if (opListed == opReal) Note("Geöffnete Datei: die Ordnerauflistung war hier schon aktuell – die Prüfung zeigt den Fehler nicht");
+Check(op1.Success && op2.Success && File.ReadAllText(Restore.InSnapshot(op2.Snapshot!, opFile)) == "Stand B",
+    $"Geöffnete, geänderte Datei mit veralteter Ordnerauflistung wird neu gesichert (Auflistung {opListed:u}, Datei {opReal:u})");
+
+// TB-16: Gründlicher Vergleich; alternative Datenströme auch beim Lesen geöffneter Dateien.
+var t16 = Path.Combine(root, "tb16"); var t16Dest = Path.Combine(root, "ziel-tb16"); Directory.CreateDirectory(t16Dest);
+var t16x = Path.Combine(t16, "x.txt"); Write(t16x, "ALT");
+var c16 = clock;
+var compare16 = false;
+BackupOptions T16() => new() { Destination = t16Dest, Sources = [t16], Machine = "TB16", MinFreeBytes = 0, Clock = () => c16, CompareContent = compare16 };
+new BackupEngine(T16()).Run();
+var t16time = File.GetLastWriteTimeUtc(t16x);
+File.WriteAllText(t16x, "NEU"); File.SetLastWriteTimeUtc(t16x, t16time);
+c16 = c16.AddHours(1);
+var t16quick = new BackupEngine(T16()).Run();
+Note($"TB-16: Schnellvergleich (Größe und Zeit) übernimmt „{File.ReadAllText(Restore.InSnapshot(t16quick.Snapshot!, t16x))}“ – die dokumentierte Grenze");
+compare16 = true; c16 = c16.AddHours(1);
+var t16full = new BackupEngine(T16()).Run();
+Check(t16full.Success && File.ReadAllText(Restore.InSnapshot(t16full.Snapshot!, t16x)) == "NEU", "TB-16: gründlicher Vergleich findet geänderten Inhalt bei gleicher Größe und Zeit");
+var t16y = Path.Combine(t16, "y.txt"); Write(t16y, "Hauptinhalt"); File.WriteAllText(t16y + ":Zusatz", "alternativer Datenstrom");
+c16 = c16.AddHours(1);
+BackupResult t16ads;
+using (new FileStream(t16y, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)) t16ads = new BackupEngine(T16()).Run();
+var t16yb = Restore.InSnapshot(t16ads.Snapshot!, t16y);
+Check(t16ads.Success && File.ReadAllText(t16yb) == "Hauptinhalt" && FileOps.StreamNames(t16yb).Any(n => n.StartsWith(":Zusatz:")) && File.ReadAllText(t16yb + ":Zusatz") == "alternativer Datenstrom",
+    $"TB-16: auch beim Lesen einer geöffneten Datei kommt der alternative Datenstrom mit ({string.Join(",", FileOps.StreamNames(t16yb))})");
+
+// TB-17: Überspringen und Stopp rechnen vom Termin aus.
+var t17 = new Settings { Frequency = Frequency.Hourly, Destination = @"E:\", LastSuccess = new DateTime(2026, 11, 23, 10, 0, 0) };
+t17.SkipNext(new DateTime(2026, 11, 23, 10, 5, 0));
+Check(t17.SkipUntil == new DateTime(2026, 11, 23, 12, 0, 0) && t17.NextBackup(new DateTime(2026, 11, 23, 10, 5, 0)) == new DateTime(2026, 11, 23, 12, 0, 0),
+    $"TB-17: Überspringen lässt den 11-Uhr-Termin aus, nächstes Backup um 12 Uhr ({t17.SkipUntil:t})");
+var t17b = new Settings { Frequency = Frequency.Hourly, Destination = @"E:\", LastSuccess = new DateTime(2026, 11, 23, 9, 0, 0) };
+t17b.StoppedByUser(new DateTime(2026, 11, 23, 10, 30, 0));
+Check(t17b.SkipAfterStop && t17b.NextBackup(new DateTime(2026, 11, 23, 10, 31, 0)) == new DateTime(2026, 11, 23, 11, 0, 0), "TB-17: nach einem Stopp Pause bis zum nächsten regulären Termin");
+var t17c = new Settings { Frequency = Frequency.Manual, Destination = @"E:\" };
+t17c.StoppedByUser(DateTime.Now);
+Check(t17c.SkipUntil == null, "TB-17: bei „Manuell“ plant ein Stopp nichts");
+
+// TB-19: Entwickler-Instanz und Schattenkopien.
+Check(!Paths.SystemAllowed(true, null) && Paths.SystemAllowed(true, "1") && Paths.SystemAllowed(false, null), "TB-19: die Entwickler-Instanz fasst die installierte Systemsicherung nicht an (außer ausdrücklich)");
+var t19reg = Path.Combine(root, "tb19-schattenkopien.json");
+Json.Write(t19reg, new List<string> { "{00000000-tbb-test}" });
+new VssSnapshotProvider(t19reg) { Remover = _ => throw new IOException("vorübergehend nicht erreichbar") }.CleanupLeftovers();
+var t19after1 = Json.Read<List<string>>(t19reg) ?? [];
+new VssSnapshotProvider(t19reg) { Remover = _ => true }.CleanupLeftovers();
+var t19after2 = Json.Read<List<string>>(t19reg) ?? [];
+Check(t19after1.Count == 1 && t19after2.Count == 0, "TB-19: eine nicht entfernte Schattenkopie bleibt vermerkt, bis das Entfernen gelingt");
 
 BackupStore.DeleteTree(root); // Backup-Dateien sind schreibgeschützt
 Console.WriteLine(failures == 0 ? $"Alle {count} Prüfungen bestanden" : $"{failures} von {count} Prüfungen fehlgeschlagen");

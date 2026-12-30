@@ -73,9 +73,14 @@ Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch installierten W
 - Eingeschaltet unter „Gesicherte Ordner“ → „Ganzes System sichern“ (nur in der installierten Fassung und nur von einem
   Administrator-Konto, denn die Backups enthalten dann die Daten aller Benutzer). Gesichert wird `C:\` plus die
   bisherigen Quellen außerhalb von C:. Das Ziel muss ein lokales NTFS-Laufwerk außerhalb der Quellen sein.
-- Gesichert wird aus einer **Schattenkopie** (VSS): ein eingefrorener, in sich stimmiger Stand, in dem auch geöffnete und
-  gesperrte Dateien (Registry, Datenbanken, Outlook) lesbar sind. Die Schattenkopie wird danach entfernt; liegen gebliebene
-  räumt der nächste Lauf weg.
+- Gesichert wird aus einer **Schattenkopie** (VSS): ein eingefrorener Stand des ganzen Laufwerks, in dem auch geöffnete und
+  gesperrte Dateien (Registry, Datenbanken, Outlook) lesbar sind. Die Schattenkopie entsteht ohne Mitwirkung der
+  VSS-Writer (Kontext `ClientAccessible`): Sie ist **absturzkonsistent** – so, als wäre in diesem Moment der Strom
+  ausgefallen –, nicht anwendungskonsistent. Windows und gängige Datenbanken kommen damit zurecht wie nach einem
+  Stromausfall; wer für eine Datenbank eine zugesicherte konsistente Sicherung braucht, sichert sie zusätzlich mit deren
+  eigenem Werkzeug. Die Registry schreibt TimeBackupBox vorher selbst auf die Platte (wie es sonst der Registry-Writer
+  täte), damit auch kurz vor dem Backup Eingetragenes dabei ist – etwa ein gerade installiertes Programm. Die
+  Schattenkopie wird danach entfernt; liegen gebliebene räumt der nächste Lauf weg.
 - Das Format bleibt der offene Ordnerbaum mit Hardlinks und WOF-Kompression. Was ein Ordnerbaum nicht trägt, steht in der
   Begleitdatei `system.tbbmeta` jedes Backups: Berechtigungen samt Besitzer und Überwachung (je Variante nur einmal),
   Attribute, Verknüpfungspunkte mit ihren Verweisdaten (Junctions, Symlinks, App-Aliase – sie werden nicht verfolgt) und
@@ -102,7 +107,7 @@ Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch installierten W
 Schritt 2 des Plans: eine Systemsicherung auf einen leeren oder neuen Datenträger zurückspielen, etwa nach einem
 Plattenausfall. Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch installierten Windows aus) folgt.
 - **Stick erstellen:** „Gesicherte Ordner“ → „Rettungsstick erstellen …“ (nur in der installierten Fassung). Wählbar sind
-  nur USB- oder Wechseldatenträger ab 2 GB ohne Windows und ohne Backups; der Stick wird gelöscht. Das Rettungsprogramm
+  nur USB- oder Wechseldatenträger ab 4 GB ohne Windows und ohne Backups; der Stick wird gelöscht. Das Rettungsprogramm
   `TimeBackupBox-Rescue.exe --make-stick N` läuft dafür mit Adminrechten in einem eigenen Fenster: Es kopiert die
   Windows-Wiederherstellungsumgebung (WinRE) dieses PCs (Ort laut `reagentc /info`, mit Backup-Rechten von der
   versteckten Partition) – sie bringt Treiber und Sprache mit –, baut sich per DISM in deren Abbild ein (`winpeshl.ini`
@@ -121,6 +126,10 @@ Plattenausfall. Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch
   3. In der wiederhergestellten Registry zeigt `\DosDevices\C:` (MountedDevices) auf die neue Partition; die übrigen
      Einträge bleiben, damit andere Laufwerke ihre Kennung behalten (TimeBackupBox findet sein Backup-Laufwerk wieder).
   4. `bcdboot` legt die Startdateien an und trägt Windows in die Firmware ein.
+  5. Alle beschriebenen Volumes werden ausdrücklich auf den Datenträger geschrieben (`FlushFileBuffers`); erst dann
+     meldet der Assistent „Fertig“ – wer danach gleich ausschaltet, verliert nichts.
+  Die neue Windows-Partition bekommt die Kennung der alten, wenn kein anderer angeschlossener Datenträger sie trägt
+  (auch beim Zurückspielen auf dieselbe Platte); dann erkennt Windows sie ohne Eingriff in die Registry wieder.
   Protokoll in `C:\Windows\Logs\TimeBackupBox` des wiederhergestellten Windows und auf dem Stick.
 - Das Rettungsprogramm ist eine eigenständige Konsolen-App ohne Sprachdaten (WinRE hat weder .NET noch ICU); es erkennt
   Datenträger über die Gerätesteuerung statt über WMI oder sprachabhängige diskpart-Ausgaben. `--list` zeigt auf jedem
@@ -131,7 +140,17 @@ Plattenausfall. Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch
 - Ziel: `<Laufwerk>\TimeBackupBox.backupdb\<Rechnername>\yyyy-MM-dd-HHmmss\C\Users\…` – jedes Backup ist ein vollständiger
   Ordnerbaum, der sich auch ohne TimeBackupBox im Explorer öffnen lässt.
 - Unveränderte Dateien (gleiche Größe und Änderungszeit wie im letzten Backup) werden als NTFS-Hardlink übernommen.
-  Auf exFAT/FAT32 geht das nicht; dann wird jedes Mal vollständig kopiert (die App warnt bei der Auswahl).
+  Größe und Zeit stammen aus der Datei selbst, nicht aus der Ordnerauflistung – NTFS trägt sie dort bei geöffneten
+  Dateien (Datenbanken, Outlook, virtuelle Platten) erst beim Schließen nach. Registry-Dateien ändert Windows, ohne Größe
+  oder Zeit anzupassen: Hives (erkennbar an ihrem `.LOG1`/`.LOG2`, geladen oder nicht), ihre Logs und die
+  Transaktionsprotokolle (`.blf`, `.regtrans-ms`) werden deshalb immer mit dem Inhalt verglichen.
+  Auf exFAT/FAT32 geht das nicht; dann wird jedes Mal vollständig kopiert (die App warnt bei der Auswahl). Die Option
+  „Inhalt gründlich vergleichen“ liest dafür beide Fassungen und findet auch Änderungen, die Größe und Zeit nicht verraten
+  (dauert länger).
+- Was gerade nicht lesbar ist – geöffnete oder gesperrte Dateien, Ordner ohne Zugriff, eine nicht verbundene Quelle –,
+  kommt in seiner letzten gesicherten Fassung ins neue Backup und ist dort als ältere Fassung mit Datum vermerkt; die Lücke
+  steht trotzdem in den Problemen. So verschwindet die letzte brauchbare Kopie auch dann nicht, wenn ältere Backups
+  ausgedünnt werden.
 - Komprimierung (Optionen, Standard „Stark“): neu gesicherte Dateien werden mit der Windows-eigenen WOF-Kompression
   verkleinert (wie `compact /exe`; Schnell = XPRESS4K, Stark = XPRESS16K, Maximal = LZX). Sie bleiben in jedem Programm
   normal lesbar, Hardlinks teilen die komprimierte Fassung, Wiederhergestelltes ist wieder unkomprimiert. Nur auf NTFS;
@@ -150,7 +169,8 @@ Plattenausfall. Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch
   „Backup jetzt erstellen“ setzen das zurück. Knappe Fälle laufen an; unterwegs prüft die App vor jeder Datei weiter und
   schafft bei Bedarf Platz.
 - Ausdünnung: stündlich für 24 h, täglich für 31 Tage, wöchentlich danach; ist das Ziel voll oder das Limit erreicht,
-  fällt das älteste Backup weg. Das neueste bleibt immer.
+  fällt das älteste Backup weg. Das neueste bleibt immer. Steht die Uhr hinter dem neuesten Backup (Ende der Sommerzeit,
+  falsch gestellte Uhr), werden neue Backups dahinter einsortiert und nach Alter nichts gelöscht, bis die Uhr aufholt.
 - Platz-Limit: der belegte Platz wird exakt geführt (Zugang beim Backup, Abgang beim Löschen nach Linkzahl). Passt die
   Buchführung nicht mehr zu den vorhandenen Backups (z. B. im Explorer gelöscht), zählt das nächste Backup über die
   NTFS-Datei-IDs neu.
@@ -163,8 +183,12 @@ Plattenausfall. Schritt 3 („Auf diesem PC wiederherstellen“ von einem frisch
   Entwicklerwerkzeuge, Spotify, Teams), Outlook-Zwischenspeicher `*.ost` und der eigene Datenordner. Echte Daten wie
   VM-Platten, WSL oder PST-Archive bleiben drin; das Hauptfenster nennt die größten neu kopierten Dateien, wenn ein Lauf
   über 1 GB kopiert.
-- Gesperrte Dateien (z. B. geöffnete Datenbanken) werden bei der Sicherung der Benutzerordner übersprungen und im
-  Protokoll genannt (die Systemsicherung liest sie aus der Schattenkopie).
+- Gesperrte Dateien (z. B. geöffnete Datenbanken) kommen bei der Sicherung der Benutzerordner in ihrer letzten
+  gesicherten Fassung mit und werden im Protokoll genannt (die Systemsicherung liest sie aus der Schattenkopie).
+- Rettung: Sie findet Ablagen bis drei Ordner unter der Laufwerkswurzel und alle, die in der versteckten Datei
+  `TimeBackupBox.stores` in der Wurzel eingetragen sind (das macht die App bei tieferen Zielen selbst). Vor dem Löschen
+  prüft der Assistent die gewählte Sicherung vollständig, durchsucht den Ziel-Datenträger gründlich nach Backups und
+  vergewissert sich unmittelbar davor, dass unter der Nummer noch eindeutig derselbe Datenträger steckt.
   Mitteilungen kommen nur beim ersten Backup, bei neuen echten Problemen (kein Zugriff, fehlende Quelle, Lesefehler)
   und bei Fehlschlägen – derselbe Fehler höchstens einmal am Tag.
 - Läuft ohne Administratorrechte im Infobereich; Autostart über `HKCU\…\Run` mit `--tray`.
